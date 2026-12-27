@@ -1,4 +1,4 @@
-import 'vuetify/styles';
+import './base.scss';
 
 import { createVuetify, type ThemeDefinition } from 'vuetify';
 import {
@@ -12,20 +12,21 @@ import {
 const apexDarkTheme: ThemeDefinition = {
   dark: true,
   colors: {
-    background: '#0B0912',
-    surface: '#13111C',
-    'surface-variant': '#1B1728',
-    primary: '#7C5CFF',
-    secondary: '#9278FF',
+    background: '#0B0F19',
+    surface: '#131A29',
+    'surface-variant': '#1B2539',
+    primary: '#6953DA',
+    'on-primary': '#FFFFFF',
+    secondary: '#B4ACFF',
     info: '#60A5FA',
     success: '#34D399',
     warning: '#FBBF24',
     error: '#FB7185',
-    'on-background': '#F7F5FF',
-    'on-surface': '#F7F5FF',
+    'on-background': '#F5F7FF',
+    'on-surface': '#F5F7FF',
   },
   variables: {
-    'border-color': '#302A43',
+    'border-color': '#2C3951',
     'high-emphasis-opacity': 0.94,
     'medium-emphasis-opacity': 0.72,
     'low-emphasis-opacity': 0.48,

@@ -19,10 +19,10 @@ function select(item: ApexNavItem, event: MouseEvent): void {
 <template>
   <nav class="apex-nav-list" :aria-label="props.ariaLabel">
     <template v-for="item in props.items" :key="item.path">
-      <button v-if="props.selectable" type="button" class="nav-link" :class="{ on: activePath === item.path }" @click="select(item, $event)">
+      <button v-if="props.selectable" type="button" class="nav-link" :class="{ on: activePath === item.path }" :aria-current="activePath === item.path ? 'page' : undefined" @click="select(item, $event)">
         <component :is="item.icon" :size="17" /><span class="nav-label">{{ item.label }}</span>
       </button>
-      <a v-else class="nav-link" :class="{ on: activePath === item.path }" :href="item.path">
+      <a v-else class="nav-link" :class="{ on: activePath === item.path }" :aria-current="activePath === item.path ? 'page' : undefined" :href="item.path">
         <component :is="item.icon" :size="17" /><span class="nav-label">{{ item.label }}</span>
       </a>
     </template>

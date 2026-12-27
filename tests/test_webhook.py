@@ -6,7 +6,9 @@ from unittest.mock import AsyncMock, patch
 
 from app import scheduler, services
 from app.main import app
-from app.models import Server
+from app.models import ActionLog, Base, ManagedUser, PlaybackRecord, Server
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.webhook import emby_webhook
 from starlette.requests import Request
 
@@ -42,8 +44,8 @@ class _PollDb(_PlaybackDb):
         self.dirty = []
         self.deleted = []
 
-    async def scalars(self, _statement):
-        return _ScalarRows([self.server])
+    async def scalars(self, statement):
+        return _ScalarRows([self.server] if statement.column_descriptions[0]["entity"] is Server else [])
 
 
 class _FakeEmbyClient:
@@ -63,12 +65,12 @@ class _FakeEmbyClient:
 class WebhookTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         services._playback_cache.clear()
-        services._playback_generations.clear()
+        services._deleted_playback_users.clear()
         scheduler.live_cache = []
 
     async def asyncTearDown(self):
         services._playback_cache.clear()
-        services._playback_generations.clear()
+        services._deleted_playback_users.clear()
         scheduler.live_cache = []
 
     def test_route_is_admin_only(self):
@@ -259,6 +261,125 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["kind"], "stop")
         self.assertEqual(len(db.rows), 1)
         self.assertEqual(db.commits, 1)
+
+
+class PlaybackPollTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.enterContext(patch.object(services, "_playback_cache", {}))
+        self.enterContext(patch.object(services, "_pending_playback", {}))
+        self.enterContext(patch.object(services, "_deleted_playback_users", set()))
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        self.addAsyncCleanup(engine.dispose)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        self.db = await self.enterAsyncContext(async_sessionmaker(engine, expire_on_commit=False)())
+        self.server = Server(id=1, name="main", base_url="http://emby.local", api_key_encrypted="x")
+        self.user = ManagedUser(server_id=1, emby_user_id="u", username="alice")
+        self.db.add_all([self.server, self.user])
+        await self.db.commit()
+
+    @staticmethod
+    def session(item="episode-1", sid="s"):
+        return {"Id": sid, "UserId": "u", "Client": "Web", "NowPlayingItem": {"Id": item, "Name": item}}
+
+    async def test_switch_and_replay_get_distinct_history_keys_after_retry(self):
+        client = _FakeEmbyClient([[self.session()], [self.session("episode-2")],
+                                  [self.session("episode-2")], [self.session()], []])
+        with patch.object(services, "client_for", return_value=client):
+            await services.poll_sessions(self.db)
+            first = services._playback_cache[(1, "s", "episode-1")]
+            first.watched_seconds = 7
+            with patch.object(self.db, "commit", side_effect=RuntimeError("write failed")):
+                with self.assertRaisesRegex(RuntimeError, "write failed"):
+                    await services.poll_sessions(self.db)
+            self.assertIs(services._playback_cache[(1, "s", "episode-1")], first)
+            for _ in range(3):
+                await services.poll_sessions(self.db)
+        rows = (await self.db.scalars(select(PlaybackRecord).order_by(PlaybackRecord.id))).all()
+        self.assertEqual([row.item_id for row in rows], ["episode-1", "episode-2", "episode-1"])
+        self.assertEqual(len({row.session_key for row in rows}), 3)
+        self.assertEqual(await self.db.scalar(select(ManagedUser.total_playback_seconds)), 7)
+        self.assertFalse(services._playback_cache)
+
+    async def test_immediate_replay_does_not_reopen_uncommitted_history(self):
+        client = _FakeEmbyClient([[self.session()], [], [self.session()], []])
+        with patch.object(services, "client_for", return_value=client):
+            await services.poll_sessions(self.db)
+            first = services._playback_cache[(1, "s", "episode-1")]
+            with patch.object(self.db, "commit", side_effect=RuntimeError("write failed")):
+                for _ in range(2):
+                    with self.assertRaisesRegex(RuntimeError, "write failed"):
+                        await services.poll_sessions(self.db)
+            replay = services._playback_cache[(1, "s", "episode-1")]
+            self.assertNotEqual(first.session_key, replay.session_key)
+            self.assertLessEqual(first.ended_at, replay.started_at)
+            await services.poll_sessions(self.db)
+        rows = (await self.db.scalars(select(PlaybackRecord).order_by(PlaybackRecord.id))).all()
+        self.assertEqual([row.session_key for row in rows], [first.session_key, replay.session_key])
+        self.assertEqual(services.as_utc(rows[0].ended_at), first.ended_at)
+        self.assertEqual(await services.flush_playback_cache(self.db), 0)
+
+    async def test_shutdown_and_webhook_retain_entries_on_write_failure(self):
+        await services._record_playback(self.db, self.server, self.session())
+        stop = {"Event": "PlaybackStop", "Session": {"Id": "s"}}
+        with patch.object(self.db, "commit", side_effect=RuntimeError("write failed")):
+            with self.assertRaises(RuntimeError):
+                await services.process_webhook_event(self.db, self.server, stop)
+            with self.assertRaises(RuntimeError):
+                await services.flush_playback_cache(self.db)
+        self.assertEqual(await services.flush_playback_cache(self.db), 1)
+        self.assertEqual(await services.flush_playback_cache(self.db), 0)
+
+    async def test_bounded_poll_isolates_errors_and_batches_policy_queries(self):
+        self.db.add_all([Server(id=i, name=str(i), base_url="http://emby.local", api_key_encrypted="x")
+                         for i in range(2, 7)])
+        self.user.client_policy_mode = "block"
+        self.user.client_policy_list = "Web"
+        await self.db.commit()
+        failed = await self.db.get(Server, 2)
+        await services._record_playback(self.db, failed, self.session())
+        active = peak = 0
+        lock_states = []
+
+        async def fetch(server):
+            nonlocal active, peak
+            active += 1
+            peak = max(active, peak)
+            lock_states.append(services._playback_lock.locked())
+            await asyncio.sleep(0)
+            active -= 1
+            if server.id == 2:
+                raise services.EmbyError("offline")
+            if server.id == 3:
+                return [{"NowPlayingItem": "invalid"}]
+            if server.id == 4:
+                async with services._playback_lock:
+                    services._deleted_playback_users.add((4, "u"))
+            return [self.session(), self.session(sid="other")]
+
+        stop = AsyncMock()
+
+        def client_for(server):
+            client = _FakeEmbyClient([])
+            client.list_sessions = lambda: fetch(server)
+            client.send_message = AsyncMock()
+            client.stop_playback = stop
+            return client
+
+        with patch.object(services, "client_for", client_for), patch.object(services, "_safe_notify"), \
+             patch.object(self.db, "scalars", wraps=self.db.scalars) as queries, self.assertLogs("app.services"):
+            result = await asyncio.wait_for(services.poll_sessions_by_server(self.db), timeout=3)
+        self.assertEqual(peak, 4)
+        self.assertFalse(any(lock_states))
+        self.assertEqual(queries.await_count, 2)  # 服务器列表 + 全部会话策略
+        self.assertEqual(result.enabled_server_ids, set(range(1, 7)))
+        self.assertEqual(result.successful_server_ids, {1, 4, 5, 6})
+        self.assertEqual({entry.server_id for entry in result.live}, {1, 5, 6})
+        self.assertIn((2, "s", "episode-1"), services._playback_cache)
+        self.assertNotIn((4, "s", "episode-1"), services._playback_cache)
+        self.assertEqual([entry.server_id for entry in result.live if entry.blocked_reason], [1, 1])
+        self.assertEqual(stop.await_count, 2)
+        self.assertEqual(len((await self.db.scalars(select(ActionLog))).all()), 2)
 
 
 if __name__ == "__main__":

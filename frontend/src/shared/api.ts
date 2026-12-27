@@ -42,21 +42,45 @@ function assertApi<T>(response: Response, payload: unknown): ApiResponse<T> {
   return envelope as ApiResponse<T>;
 }
 
-export async function getApi<T>(path: string): Promise<ApiResponse<T>> {
-  const response = await fetch(normalizeApiPath(path), {
+const REQUEST_TIMEOUT_MS = 30_000;
+
+async function requestApi<T>(path: string, options: RequestInit, signal?: AbortSignal): Promise<ApiResponse<T>> {
+  const controller = new AbortController();
+  const cancel = () => controller.abort(signal?.reason);
+  if (signal?.aborted) cancel();
+  else signal?.addEventListener('abort', cancel, { once: true });
+  let timedOut = false;
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(normalizeApiPath(path), { ...options, signal: controller.signal });
+    const payload = await readPayload(response);
+    if (controller.signal.aborted) throw controller.signal.reason;
+    return assertApi<T>(response, payload);
+  } catch (reason) {
+    if (timedOut) throw new ApiError(options.method ? '请求超时，请先刷新确认操作结果。' : '请求超时，请检查网络后重试。', 0);
+    if (reason instanceof TypeError && !signal?.aborted) {
+      throw new ApiError('无法连接服务，请检查网络后重试。', 0);
+    }
+    throw reason;
+  } finally {
+    window.clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
+  }
+}
+
+export function getApi<T>(path: string, signal?: AbortSignal): Promise<ApiResponse<T>> {
+  return requestApi<T>(path, {
     headers: { Accept: 'application/json' },
     credentials: 'same-origin',
-  });
-  return assertApi<T>(response, await readPayload(response));
+  }, signal);
 }
 
-export async function postApi<T>(
-  path: string,
-  payload: Record<string, unknown>,
-  csrfToken: string,
-): Promise<ApiResponse<T>> {
-  const response = await fetch(normalizeApiPath(path), {
-    method: 'POST',
+function mutate<T>(method: 'POST' | 'PATCH' | 'DELETE', path: string, payload: Record<string, unknown>, csrfToken: string): Promise<ApiResponse<T>> {
+  return requestApi<T>(path, {
+    method,
     headers: {
       Accept: 'application/json',
       'Content-Type': 'application/json',
@@ -65,40 +89,16 @@ export async function postApi<T>(
     credentials: 'same-origin',
     body: JSON.stringify({ ...payload, csrf_token: csrfToken }),
   });
-  return assertApi<T>(response, await readPayload(response));
 }
 
-export async function patchApi<T>(
-  path: string,
-  payload: Record<string, unknown>,
-  csrfToken: string,
-): Promise<ApiResponse<T>> {
-  const response = await fetch(normalizeApiPath(path), {
-    method: 'PATCH',
-    headers: {
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-      'X-CSRF-Token': csrfToken,
-    },
-    credentials: 'same-origin',
-    body: JSON.stringify({ ...payload, csrf_token: csrfToken }),
-  });
-  return assertApi<T>(response, await readPayload(response));
+export function postApi<T>(path: string, payload: Record<string, unknown>, csrfToken: string): Promise<ApiResponse<T>> {
+  return mutate<T>('POST', path, payload, csrfToken);
 }
 
-export async function deleteApi<T>(
-  path: string,
-  csrfToken: string,
-): Promise<ApiResponse<T>> {
-  const response = await fetch(normalizeApiPath(path), {
-    method: 'DELETE',
-    headers: {
-      Accept: 'application/json',
-      'X-CSRF-Token': csrfToken,
-      'Content-Type': 'application/json',
-    },
-    credentials: 'same-origin',
-    body: JSON.stringify({ csrf_token: csrfToken }),
-  });
-  return assertApi<T>(response, await readPayload(response));
+export function patchApi<T>(path: string, payload: Record<string, unknown>, csrfToken: string): Promise<ApiResponse<T>> {
+  return mutate<T>('PATCH', path, payload, csrfToken);
+}
+
+export function deleteApi<T>(path: string, csrfToken: string): Promise<ApiResponse<T>> {
+  return mutate<T>('DELETE', path, {}, csrfToken);
 }

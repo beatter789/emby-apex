@@ -1,18 +1,20 @@
 :root {
   color-scheme: dark;
-  --bg: #0b0912;
-  --surface: #13111c;
-  --surface-raised: #1b1728;
-  --surface-hover: #211c30;
-  --border: #302a43;
-  --border-strong: #473d61;
-  --text: #f7f5ff;
-  --muted: #a9a3b8;
-  --subtle: #756e86;
-  --primary: #7c5cff;
-  --primary-hover: #9278ff;
-  --primary-soft: rgba(124, 92, 255, .16);
-  --focus: #b9acff;
+  --bg: #0b0f19;
+  --surface: #131a29;
+  --surface-raised: #1b2539;
+  --surface-hover: #24324a;
+  --border: #2c3951;
+  --border-strong: #485a78;
+  --text: #f5f7ff;
+  --muted: #b0bdd3;
+  --subtle: #93a3be;
+  --primary: #6953da;
+  --primary-active: #735ce2;
+  --primary-hover: #bcb4ff;
+  --primary-soft: rgba(144, 127, 255, .16);
+  --focus: #c4bcff;
+  --button-glass: rgba(48, 65, 94, .48);
   --success: #34d399;
   --success-soft: rgba(52, 211, 153, .14);
   --info: #60a5fa;
@@ -21,17 +23,17 @@
   --warning-soft: rgba(251, 191, 36, .14);
   --danger: #fb7185;
   --danger-soft: rgba(251, 113, 133, .14);
-  --radius: 8px;
-  --radius-sm: 6px;
-  --shadow: 0 10px 28px rgba(0, 0, 0, .24);
+  --radius: 14px;
+  --radius-sm: 10px;
+  --shadow: 0 10px 28px rgba(0, 5, 18, .22);
   --font-size: 14px;
   --sidebar-width: 240px;
   --nav-gap: 16px;
-  --nav-glass: rgba(19, 17, 28, .78);
-  --nav-glass-strong: rgba(19, 17, 28, .9);
-  --input-bg: rgba(27, 23, 40, .72);
-  --input-bg-focus: rgba(33, 28, 48, .92);
-  --input-border: rgba(71, 61, 97, .88);
+  --nav-glass: rgba(19, 26, 41, .78);
+  --nav-glass-strong: rgba(19, 26, 41, .92);
+  --input-bg: rgba(27, 37, 57, .72);
+  --input-bg-focus: rgba(35, 47, 72, .96);
+  --input-border: rgba(83, 101, 135, .9);
   --input-border-focus: var(--focus);
   --input-label-bg: var(--surface);
   --layout-footer-dock-height: 78px;
@@ -57,14 +59,15 @@ body {
   font: var(--font-size)/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", sans-serif;
   overflow-x: hidden;
 }
-body.portal-shell { padding-bottom: 0; background: #0d0f14; }
+body.portal-shell { padding-bottom: 0; }
 body.admin-shell { padding-bottom: 0; }
 .apex-vuetify-app { min-height: 100dvh; min-width: 0; max-width: 100%; background: transparent !important; color: var(--text); }
 .apex-vuetify-app .v-application__wrap { min-height: 100dvh; min-width: 0; max-width: 100%; background: transparent; }
 .apex-vuetify-app .v-application__wrap > .v-main { background: transparent; }
 #app { min-width: 0; max-width: 100%; }
-.apex-ui-button { text-transform: none; letter-spacing: 0; font-weight: 650; }
-.apex-ui-button .v-btn__content { gap: 7px; }
+.apex-ui-button.v-btn { text-transform: none; letter-spacing: 0; font-weight: 650; border-radius: var(--radius-sm); }
+.apex-ui-button .v-btn__content { display: inline-flex; align-items: center; justify-content: center; gap: 7px; line-height: 1.3; }
+.apex-ui-button.login-submit { min-height: 48px !important; font-size: 16px; }
 .apex-ui-button.v-btn--variant-flat {
   box-shadow: 0 6px 18px rgba(124, 92, 255, .2);
   transition: transform .2s ease, box-shadow .2s ease;
@@ -160,30 +163,42 @@ body.admin-shell { padding-bottom: 0; }
 a { color: var(--primary-hover); text-decoration: none; }
 a:hover { color: #b0a0ff; }
 button, input, select, textarea { font: inherit; }
-button, a.btn { min-height: 44px; white-space: nowrap; }
-button {
+button, a.btn, .button-link {
   display: inline-flex;
+  min-height: 44px;
   align-items: center;
   justify-content: center;
   gap: 7px;
+  text-align: center;
+  line-height: 1.3;
+  white-space: nowrap;
+  touch-action: manipulation;
+}
+:is(button, a.btn, .button-link, .v-btn__content) > svg { display: block; flex: none; }
+button {
   padding: 9px 15px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  background: var(--surface-raised);
+  background: var(--button-glass);
   color: var(--text);
   cursor: pointer;
   transition: background .16s ease, border-color .16s ease, transform .16s ease;
 }
-button:hover { background: var(--surface-hover); border-color: var(--border-strong); }
+button:where(:not(:disabled)):hover { background: var(--surface-hover); border-color: var(--border-strong); }
 button:active { transform: translateY(1px); }
-button:disabled { cursor: not-allowed; opacity: .48; transform: none; }
-button.primary, a.btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; font-weight: 650; }
-button.primary:hover, a.btn.primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); }
-button.danger, a.btn.danger { color: var(--danger); border-color: rgba(251, 113, 133, .38); }
-button.danger:hover, a.btn.danger:hover { background: var(--danger-soft); }
-button.secondary { color: var(--primary-hover); background: var(--primary-soft); border-color: rgba(124, 92, 255, .34); }
+button:disabled { cursor: not-allowed; opacity: .56; transform: none; }
+button.primary, a.btn.primary { background: var(--primary); border-color: rgba(192, 181, 255, .32); color: white; font-weight: 650; }
+button.primary:hover:not(:disabled), a.btn.primary:hover { background: var(--primary-active); border-color: var(--focus); }
+button.danger, a.btn.danger { background: rgba(251, 113, 133, .08); color: #ff9eae; border-color: rgba(251, 113, 133, .38); }
+button.danger:hover:not(:disabled), a.btn.danger:hover { background: var(--danger-soft); }
+button.secondary { color: var(--primary-hover); background: var(--primary-soft); border-color: rgba(151, 131, 255, .34); }
 button.sm, a.btn.sm { min-height: 36px; padding: 6px 10px; font-size: 12px; }
-a.btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; text-align: center; }
+@media (pointer: coarse) {
+  button.sm, a.btn.sm { min-height: 44px; min-width: 44px; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  :root { --nav-glass: var(--surface); --nav-glass-strong: var(--surface); --button-glass: var(--surface-raised); }
+}
 #app input:not([type=checkbox]):not([type=radio]):not([type=file]), #app select, #app textarea,
 .apex-dialog input:not([type=checkbox]):not([type=radio]):not([type=file]), .apex-dialog select, .apex-dialog textarea {
   width: 100%;
@@ -413,12 +428,16 @@ details[open] summary { margin-bottom: 12px; color: var(--text); }
    the credential text independent from Vuetify's global field rules. */
 .login-root { position: relative; display: flex; box-sizing: border-box; min-height: 100vh; min-height: 100dvh; align-items: center; justify-content: center; overflow-x: clip; isolation: isolate; padding: calc(env(safe-area-inset-top, 0px) + 24px) 16px calc(env(safe-area-inset-bottom, 0px) + 24px); }
 .login-ambient-light { position: absolute; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; }
-.login-ambient-light__wash { position: absolute; inset: -12%; background: radial-gradient(ellipse at 78% 18%, rgba(124, 92, 255, .18), transparent 48%), linear-gradient(145deg, transparent 28%, rgba(124, 92, 255, .07) 72%, transparent); filter: blur(40px); animation: auth-ambient-drift 18s ease-in-out infinite alternate; }
-@keyframes auth-ambient-drift { to { transform: translate3d(-1.5%, 1%, 0) scale(1); } }
+.login-ambient-light__wash {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse at 75% 12%, rgba(121, 103, 243, .21), transparent 54%),
+              radial-gradient(ellipse at 14% 86%, rgba(53, 154, 203, .13), transparent 52%);
+}
 .auth-wrapper { position: relative; z-index: 2; width: 100%; min-width: 0; }
 .login-card { position: relative; width: min(100%, 430px); margin: 0 auto; overflow: hidden; border: 1px solid rgba(71, 61, 97, .72); border-radius: 20px; background: transparent; box-shadow: 0 20px 54px rgba(0, 0, 0, .38); }
 .login-card::before { position: absolute; inset: 0 38% auto 13%; z-index: 4; height: 1px; background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .54), transparent); content: ''; opacity: .55; pointer-events: none; }
-.login-card__surface { position: absolute; inset: 0; z-index: 0; border-radius: inherit; background: linear-gradient(145deg, rgba(255, 255, 255, .08), transparent 34%), rgba(19, 17, 28, .82); backdrop-filter: blur(22px) saturate(118%); pointer-events: none; }
+.login-card__surface { position: absolute; inset: 0; z-index: 0; border-radius: inherit; background: linear-gradient(145deg, rgba(255, 255, 255, .08), transparent 34%), rgba(19, 26, 41, .82); backdrop-filter: blur(22px) saturate(118%); pointer-events: none; }
 .login-card__content { position: relative; z-index: 2; padding: 30px; }
 .login-head { display: flex; flex-direction: column; align-items: center; width: 100%; margin-bottom: 17px; text-align: center; }
 .login-logo-mark { width: 72px; height: 72px; margin-bottom: 12px; border-radius: 18px; object-fit: cover; box-shadow: 0 10px 26px rgba(0, 0, 0, .28); }
@@ -461,11 +480,11 @@ details[open] summary { margin-bottom: 12px; color: var(--text); }
   .login-card__surface, .native-login-field { backdrop-filter: none; background: var(--surface); }
 }
 @media (prefers-contrast: more) {
-  .login-card__surface { background: rgba(19, 17, 28, .96); }
+  .login-card__surface { background: rgba(19, 26, 41, .96); }
   .native-login-field { border-color: rgba(247, 245, 255, .68); }
 }
 @supports not (backdrop-filter: blur(1px)) {
-  .login-card__surface, .native-login-field { background: rgba(19, 17, 28, .96); }
+  .login-card__surface, .native-login-field { background: rgba(19, 26, 41, .96); }
 }
 #mobile-more-dialog { width: min(90vw, 360px); padding: 18px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
 #mobile-more-dialog.open { position: fixed; z-index: 80; top: 50%; left: 50%; display: grid; align-content: start; width: min(360px, calc(100vw - 24px)); max-height: calc(100vh - 32px); margin: 0; padding-bottom: max(18px, env(safe-area-inset-bottom)); overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; transform: translate(-50%, -50%); }
@@ -589,7 +608,7 @@ details[open] summary { margin-bottom: 12px; color: var(--text); }
 .notification-event-compact h3 { margin: 0 0 10px; color: var(--text); font-size: 14px; }
 .notification-event-toggle-grid { display: flex; flex-wrap: wrap; gap: 9px 14px; }
 .notification-event-toggle-grid .notification-switch { margin: 0; }
-.notification-config-panel .apex-dialog-actions { position: sticky; bottom: -20px; margin: 22px -26px -20px; padding: 14px 26px max(14px, env(safe-area-inset-bottom)); background: linear-gradient(180deg, rgba(19, 17, 28, .78), var(--surface) 26%); }
+.notification-config-panel .apex-dialog-actions { position: sticky; bottom: -20px; margin: 22px -26px -20px; padding: 14px 26px max(14px, env(safe-area-inset-bottom)); background: linear-gradient(180deg, rgba(19, 26, 41, .78), var(--surface) 26%); }
 
 /* Management cards and detail dialogs follow the compact MoviePilot-style
    workspace: records are scannable at a glance, while edits stay in context. */
@@ -795,7 +814,10 @@ details[open] summary { margin-bottom: 12px; color: var(--text); }
 /* MoviePilot v3-style mobile dock: a separate pill container with a
    VBtnToggle-like row. The dock is presentation-only; links keep Apex routes. */
 .apex-mobile-dock { display: none; }
-.apex-mobile-dock-card { flex: 0 0 auto; overflow: hidden; border: 1px solid var(--border); border-radius: 9999px; background: rgba(19, 17, 28, .82); box-shadow: var(--shadow); backdrop-filter: blur(24px) saturate(130%); pointer-events: auto; }
+.apex-mobile-dock-card { flex: 0 0 auto; overflow: hidden; border: 1px solid rgba(152, 177, 219, .24); border-radius: 9999px; background: var(--nav-glass); box-shadow: 0 8px 24px rgba(0, 5, 18, .38); backdrop-filter: blur(16px) saturate(125%); pointer-events: auto; }
+@supports not (backdrop-filter: blur(1px)) {
+  .apex-mobile-dock-card { background: var(--nav-glass-strong); }
+}
 .apex-mobile-dock-toggle { display: flex; align-items: stretch; justify-content: space-around; min-width: 0; padding: 4px 6px; }
 .apex-mobile-dock-btn { display: flex; flex: 1 1 0; min-width: 56px; min-height: 56px; align-items: center; justify-content: center; padding: 2px 6px; border: 0; border-radius: 9999px; background: transparent; color: var(--muted); text-decoration: none; white-space: nowrap; }
 .apex-mobile-dock-btn:hover { background: transparent; color: var(--text); }
@@ -805,6 +827,9 @@ details[open] summary { margin-bottom: 12px; color: var(--text); }
 .apex-mobile-dock-btn-content > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; font-size: 10px; white-space: nowrap; }
 
 @media (max-width: 680px), (max-height: 520px) and (max-width: 900px) and (orientation: landscape) {
+  html, .portal-workspace > .portal-main, .portal-request-workspace .vue-request-app {
+    scroll-padding-bottom: calc(var(--layout-footer-dock-height) + env(safe-area-inset-bottom) + 12px);
+  }
   .portal-header { top: auto; flex-wrap: nowrap; align-items: center; gap: 5px; padding: max(7px, env(safe-area-inset-top)) 7px 7px; }
   .portal-header .portal-brand { flex: 1 1 auto; min-width: 0; font-size: 18px; }
   .portal-header .portal-brand img { width: 32px; height: 32px; }
@@ -883,7 +908,7 @@ details[open] summary { margin-bottom: 12px; color: var(--text); }
   }
   #mobile-more-dialog.admin-more-dialog::backdrop { background: var(--bg); }
   .admin-more-shell { position: relative; display: flex; width: 100%; height: 100%; min-height: 0; flex-direction: column; background: var(--bg); }
-  .admin-more-header { display: flex; min-height: 64px; align-items: center; gap: 9px; padding: max(10px, env(safe-area-inset-top)) 14px 9px; border-bottom: 1px solid rgba(71, 61, 97, .56); background: rgba(19, 17, 28, .92); }
+  .admin-more-header { display: flex; min-height: 64px; align-items: center; gap: 9px; padding: max(10px, env(safe-area-inset-top)) 14px 9px; border-bottom: 1px solid rgba(71, 61, 97, .56); background: rgba(19, 26, 41, .92); }
   .admin-more-heading { display: grid; min-width: 0; flex: 1; gap: 0; line-height: 1.2; }
   .admin-more-heading span { overflow: hidden; color: var(--subtle); font-size: 10px; letter-spacing: .06em; text-overflow: ellipsis; text-transform: uppercase; white-space: nowrap; }
   .admin-more-heading strong { color: var(--text); font-size: 17px; font-weight: 700; }
@@ -902,7 +927,7 @@ details[open] summary { margin-bottom: 12px; color: var(--text); }
   .admin-more-group { margin: 0 0 15px; }
   .admin-more-group:last-child { margin-bottom: 0; }
   .admin-more-group h2 { margin: 0 4px 7px; color: var(--subtle); font-size: 10px; font-weight: 650; letter-spacing: .08em; line-height: 1.2; text-transform: uppercase; }
-  .admin-more-items { overflow: hidden; border: 1px solid rgba(71, 61, 97, .56); border-radius: 9px; background: rgba(19, 17, 28, .76); }
+  .admin-more-items { overflow: hidden; border: 1px solid rgba(71, 61, 97, .56); border-radius: 9px; background: rgba(19, 26, 41, .76); }
   .admin-more-item { display: grid; grid-template-columns: 34px minmax(0, 1fr) 20px; min-height: 50px; align-items: center; gap: 10px; padding: 7px 10px; border-top: 1px solid rgba(71, 61, 97, .42); color: var(--text); text-decoration: none; transition: background .16s ease, border-color .16s ease; }
   .admin-more-item:first-child { border-top: 0; }
   .admin-more-item:hover, .admin-more-item:focus-visible { background: var(--surface-hover); color: var(--text); outline: none; }

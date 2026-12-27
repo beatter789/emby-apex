@@ -1,13 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import {
   AlertCircle,
   ArrowLeft,
-  CalendarDays,
   CheckCircle2,
-  Clock3,
   Film,
-  Gift,
   KeyRound,
   LayoutDashboard,
   LoaderCircle,
@@ -15,18 +12,11 @@ import {
   RefreshCw,
   Search,
   ScanLine,
-  Send,
   Settings,
-  Star,
-  Tv,
-  UserRound,
-  Users,
   WifiOff,
-  X,
 } from 'lucide-vue-next';
 import { ApiError, getApi, postApi } from '../shared/api';
 import { AppNav, MobileBottomNav } from '../shared/components';
-import { formatDateTime } from '../shared/format';
 import { goBack as navigateBack } from '../shared/router';
 import MediaDetailView from './MediaDetailView.vue';
 
@@ -39,6 +29,16 @@ export type CreditPerson = {
   name: string;
   character?: string | null;
   profile_url?: string | null;
+};
+
+export type Episode = {
+  episode_number?: number;
+  season_number?: number;
+  season?: number;
+  name?: string;
+  title?: string;
+  overview?: string;
+  air_date?: string;
 };
 
 export type MediaItem = {
@@ -72,8 +72,9 @@ export type MediaItem = {
   tvdb_id?: string | number | null;
   library_state?: string;
   moviepilot_subscribe_state?: string;
-  season_info?: Array<{ season_number?: number; name?: string; episode_count?: number; overview?: string; air_date?: string; poster_path?: string }>;
-  episodes_info?: Record<string, Array<{ episode_number?: number; name?: string; overview?: string; air_date?: string }>> | Array<Record<string, any>>;
+  season_numbers?: number[];
+  season_info?: Array<{ season_number?: number; name?: string; episode_count?: number; overview?: string; air_date?: string; poster_path?: string; status?: string }>;
+  episodes_info?: Record<string, Episode[]> | Episode[];
   detail_snapshot?: Record<string, any>;
 };
 
@@ -110,20 +111,6 @@ const portalNav = [
 const isFriend = ref(false);
 const visiblePortalNav = computed(() => isFriend.value ? portalNav.filter(item => !item.path.includes('#activation') && !item.path.includes('#scan')) : portalNav);
 
-const detailFields = [
-  'release_date',
-  'tagline',
-  'status',
-  'rating',
-  'runtime_minutes',
-  'genres',
-  'directors',
-  'cast',
-  'seasons',
-  'episodes',
-  'backdrop_url',
-] as const;
-
 const props = defineProps<Props>();
 const standalone = props.standalone !== false;
 const csrfToken = ref(props.bootstrap.csrfToken || '');
@@ -131,14 +118,14 @@ const tab = ref<RequestTab>(props.bootstrap.tab === 'rejected' ? 'search' : (pro
 const mode = ref<SearchMode>(props.bootstrap.mode || 'multi');
 const query = ref(props.bootstrap.query || '');
 const year = ref(props.bootstrap.year || '');
-const results = ref<MediaItem[]>(props.bootstrap.results || []);
+const results = shallowRef<MediaItem[]>(props.bootstrap.results || []);
 const selected = ref<MediaItem | null>(props.bootstrap.selected || null);
-const lists = ref<RequestLists>({ pending: [], in_library: [], rejected: [] });
+const lists = shallowRef<RequestLists>({ pending: [], in_library: [], rejected: [] });
 const note = ref('');
 const loading = ref(false);
 const listsLoading = ref(false);
 const detailLoading = ref(false);
-const submitting = ref(false);
+const submittingKeys = ref(new Set<string>());
 const searched = ref(Boolean(props.bootstrap.query));
 const errorMessage = ref(props.bootstrap.error || '');
 const successMessage = ref(props.bootstrap.notice || '');
@@ -146,57 +133,31 @@ const loginExpired = ref(false);
 const detailError = ref('');
 const detailNotice = ref('');
 const detailLoginExpired = ref(false);
-const requestKey = ref('');
+const loadDetailError = ref('');
+const listsLoginExpired = ref(false);
+const listsError = ref('');
 const online = ref(typeof navigator === 'undefined' ? true : navigator.onLine);
 const listsRequestSucceeded = ref(false);
-const detailVisible = ref(false);
+const lifetime = new AbortController();
+let searchController: AbortController | undefined;
+let listsController: AbortController | undefined;
+let detailController: AbortController | undefined;
+let listsUpdatedAt = 0;
+const PAGE_SIZE = 24;
+const resultLimit = ref(PAGE_SIZE);
+const listLimit = ref(PAGE_SIZE);
+const visibleResults = computed(() => results.value.slice(0, resultLimit.value));
+const detailVersion = ref(0);
 const detailDialog = ref<HTMLDialogElement | null>(null);
 const logoutBusy = ref(false);
-const selectedSeasons = ref<number[]>([]);
-const expandedSeasons = ref<number[]>([]);
-const seasonLoading = ref<Record<number, boolean>>({});
-
-type SeasonEntry = { number: number; episodes: Array<Record<string, any>>; count: number; state?: string };
-const seasonEntries = computed<SeasonEntry[]>(() => {
-  const item = selected.value;
-  if (!item || item.media_type !== 'tv') return [];
-  const out: SeasonEntry[] = [];
-  const info = item.season_info;
-  if (Array.isArray(info)) {
-    info.forEach((s: any, i) => {
-      const n = Number(s?.season_number ?? s?.number ?? i + 1);
-      if (Number.isFinite(n)) out.push({ number: n, episodes: [], count: Number(s?.episode_count || 0), state: s?.status || s?.state });
-    });
-  }
-  const eps = item.episodes_info;
-  if (eps && typeof eps === 'object') {
-    Object.entries(eps).forEach(([key, list]) => {
-      const n = Number(key); if (!Number.isFinite(n)) return;
-      const found = out.find(s => s.number === n);
-      const episodes = Array.isArray(list) ? (list as any[]).map(ep => (ep && typeof ep === 'object' ? ep : { episode_number: ep })) : [];
-      if (found) { found.episodes = episodes; found.count = found.count || episodes.length; }
-      else out.push({ number: n, episodes, count: episodes.length });
-    });
-  }
-  if (!out.length && item.seasons) {
-    for (let n = 1; n <= item.seasons; n += 1) out.push({ number: n, episodes: [], count: n === 1 ? Number(item.episodes || 0) : 0 });
-  }
-  return out.sort((a, b) => a.number - b.number);
-});
-function episodeLabel(ep: Record<string, any>, index: number): string {
-  const n = Number(ep.episode_number ?? ep.number ?? index + 1);
-  const title = ep.name || ep.title || '';
-  return `E${String(Number.isFinite(n) ? n : index + 1).padStart(2, '0')}${title ? ` · ${title}` : ''}`;
-}
-
 const isIdMode = computed(() => mode.value === 'movie_id' || mode.value === 'tv_id');
 const pending = computed(() => lists.value.pending);
 const inLibrary = computed(() => lists.value.in_library);
 const rejected = computed(() => lists.value.rejected);
 const pendingCount = computed(() => listsRequestSucceeded.value ? pending.value.length : props.bootstrap.pendingCount || 0);
 const libraryCount = computed(() => listsRequestSucceeded.value ? inLibrary.value.length : props.bootstrap.libraryCount || 0);
-const rejectedCount = computed(() => listsRequestSucceeded.value ? rejected.value.length : props.bootstrap.rejectedCount || 0);
 const activeList = computed(() => ({ pending: pending.value, library: inLibrary.value, rejected: rejected.value } as Record<string, MediaItem[]>)[tab.value] || []);
+const visibleList = computed(() => activeList.value.slice(0, listLimit.value));
 const listTitle = computed(() => ({ pending: '进行中的求片', library: '已入库', rejected: '已拒绝' } as Record<string, string>)[tab.value] || '');
 const listEmpty = computed(() => ({ pending: '还没有进行中的求片。', library: '当前还没有已入库的求片。', rejected: '还没有被拒绝的求片。' } as Record<string, string>)[tab.value] || '');
 const requestStateByKey = computed(() => {
@@ -207,24 +168,24 @@ const requestStateByKey = computed(() => {
   return state;
 });
 const selectedState = computed(() => selected.value ? itemRequestState(selected.value) : '');
-// Keep the subscribe action available whenever a media item is selected.  A
-// transient detail request failure/loading state should not make the button
-// permanently inert: the backend resolves the canonical MoviePilot media
-// identity again when creating the subscription and returns a useful error.
-const selectedCanSubmit = computed(() => Boolean(selected.value && !submitting.value && online.value && selectedState.value !== 'pending' && selectedState.value !== 'library'));
+const selectedRequest = computed(() => {
+  if (!selected.value) return;
+  const key = recordKey(selected.value);
+  if (selectedState.value === 'pending') return pending.value.find(item => recordKey(item) === key);
+  if (selectedState.value === 'library') return inLibrary.value.find(item => recordKey(item) === key);
+});
+const submitting = computed(() => Boolean(selected.value && submittingKeys.value.has(recordKey(selected.value))));
 
 function recordKey(item: Pick<MediaItem, 'media_type' | 'tmdb_id'> & Partial<MediaItem>): string {
-  return `${item.media_type}:${item.media_source || 'themoviedb'}:${item.media_id || item.tmdb_id}`;
+  const source = !item.media_source || item.media_source === 'tmdb' ? 'themoviedb' : item.media_source;
+  return `${item.media_type}:${source}:${item.media_id || item.tmdb_id}`;
 }
 
 function itemRequestState(item: MediaItem): 'pending' | 'library' | 'rejected' | '' {
   const fromList = requestStateByKey.value[recordKey(item)];
-  if (fromList) return fromList;
+  if (fromList === 'library' || item.status === 'in_library' || item.library_state === 'in_library') return 'library';
   if (item.status === 'pending') return 'pending';
-  if (item.status === 'in_library') return 'library';
-  if (item.status === 'rejected') return 'rejected';
-  if (item.library_state === 'in_library') return 'library';
-  return '';
+  return fromList || (item.status === 'rejected' ? 'rejected' : '');
 }
 
 function statusLabel(state: string): string {
@@ -239,23 +200,8 @@ function mediaLabel(item: MediaItem): string {
   return item.media_type === 'movie' ? '电影' : '电视剧';
 }
 
-function libraryStateLabel(item: MediaItem): string {
-  if (itemRequestState(item) === 'library') return '已入库';
-  // 用户端不展示库状态无法确认/未入库标签。
-  if (item.library_state === 'unknown' || item.library_state === 'not_in_library') return '';
-  return '';
-}
-
 function poster(item: MediaItem): string {
   return item.poster_local_url || item.poster_url || '/static/logoicon.png';
-}
-
-function profileImage(person: CreditPerson): string {
-  return person.profile_url || '/static/logoicon.png';
-}
-
-function hasCompleteDetails(item: MediaItem): boolean {
-  return Boolean(item.title && item.media_type && (item.media_id || item.tmdb_id) && detailFields.every((field) => Object.prototype.hasOwnProperty.call(item, field)));
 }
 
 function clearMessages(): void {
@@ -291,284 +237,186 @@ function detailErrorMessage(error: unknown, fallback: string): string {
 }
 
 async function loadLists(): Promise<void> {
+  listsController?.abort();
+  listsController = new AbortController();
+  const { signal } = listsController;
   listsLoading.value = true;
+  listsError.value = '';
   try {
-    const response = await getApi<RequestLists>('/requests');
-    const nextLists = {
+    const response = await getApi<RequestLists>('/requests?compact=true', signal);
+    if (signal.aborted) return;
+    lists.value = {
       pending: response.data?.pending || [],
       in_library: response.data?.in_library || [],
       rejected: response.data?.rejected || [],
     };
-    lists.value = nextLists;
     listsRequestSucceeded.value = true;
+    listsUpdatedAt = Date.now();
   } catch (error) {
-    handleError(error, '求片列表加载失败，请稍后重试。');
+    if (signal.aborted) return;
+    listsLoginExpired.value = error instanceof ApiError && error.status === 401;
+    listsError.value = listsLoginExpired.value ? '登录已失效。' : '求片列表加载失败。';
   } finally {
-    listsLoading.value = false;
+    if (!signal.aborted) listsLoading.value = false;
   }
 }
+
+function resetSearch(): void {
+  searchController?.abort();
+  loading.value = false;
+  searched.value = false;
+  results.value = [];
+  resultLimit.value = PAGE_SIZE;
+}
+
+watch([mode, query, year], resetSearch, { flush: 'sync' });
 
 async function search(): Promise<void> {
   clearMessages();
-  selected.value = null;
   closeDetailDialog();
-  note.value = '';
-  searched.value = true;
+  resetSearch();
   if (!query.value.trim()) {
-    results.value = [];
     errorMessage.value = '请输入名称或 TMDB ID。';
     return;
   }
+  searchController = new AbortController();
+  const { signal } = searchController;
   loading.value = true;
   try {
-    const params = new URLSearchParams({ mode: mode.value, query: query.value.trim(), year: year.value.trim() });
-    const response = await getApi<{ results: MediaItem[] }>(`/requests/search?${params.toString()}`);
+    const params = new URLSearchParams({ mode: mode.value, query: query.value.trim(), year: isIdMode.value ? '' : year.value.trim() });
+    const response = await getApi<{ results: MediaItem[] }>(`/requests/search?${params}`, signal);
+    if (signal.aborted) return;
     results.value = response.data?.results || [];
+    searched.value = true;
   } catch (error) {
-    results.value = [];
-    handleError(error, '搜索失败，请检查网络或代理设置。');
+    if (!signal.aborted) handleError(error, '搜索失败，请检查网络后重试。');
   } finally {
-    loading.value = false;
+    if (!signal.aborted) loading.value = false;
   }
 }
 
-function openDetailDialog(): void {
-  detailVisible.value = true;
-  void nextTick(() => {
-    const dialog = detailDialog.value;
-    if (dialog && typeof dialog.showModal === 'function' && !dialog.open) dialog.showModal();
-    else if (dialog) dialog.setAttribute('open', '');
-  });
-}
-
 function closeDetailDialog(): void {
-  const dialog = detailDialog.value;
-  if (dialog?.open && typeof dialog.close === 'function') dialog.close();
-  detailVisible.value = false;
+  detailController?.abort();
+  if (detailDialog.value?.open) detailDialog.value.close?.();
+  selected.value = null;
+  detailLoading.value = false;
   if (location.hash.startsWith('#media=')) history.replaceState(null, '', location.pathname + location.search);
 }
 
-async function select(item: MediaItem): Promise<void> {
+function select(item: MediaItem): void {
   clearMessages();
+  detailController?.abort();
+  detailLoading.value = false;
+  detailController = new AbortController();
+  detailVersion.value += 1;
   detailError.value = '';
   detailNotice.value = '';
   detailLoginExpired.value = false;
   selected.value = { ...item };
-  history.pushState(null, '', `#media=${encodeURIComponent(item.media_source || 'themoviedb')}:${encodeURIComponent(item.media_id || String(item.tmdb_id))}`);
-  selectedSeasons.value = item.media_type === 'tv' ? seasonEntries.value.map(s => s.number) : [];
-  expandedSeasons.value = [];
   note.value = item.note || '';
-  openDetailDialog();
-  if (item.id && tab.value !== 'search') {
-    detailLoading.value = true;
-    try {
-      const response = await getApi<MediaItem>(`/requests/${encodeURIComponent(String(item.id))}`);
-      Object.assign(item, response.data || {});
-      selected.value = { ...item, ...(response.data || {}) };
-      if (selected.value.media_type === 'tv' && !selectedSeasons.value.length) selectedSeasons.value = seasonEntries.value.map(s => s.number);
-      return;
-    } catch (error) {
-      detailError.value = detailErrorMessage(error, '作品详情加载失败，请稍后重试。');
-      return;
-    } finally {
-      detailLoading.value = false;
-    }
-  }
-  // Library summaries use a negative snapshot id after retention; the same
-  // local detail endpoint resolves those summaries without live MoviePilot.
-  if (tab.value !== 'search') return;
+  history.pushState(null, '', `#media=${encodeURIComponent(item.media_source || 'themoviedb')}:${encodeURIComponent(item.media_id || String(item.tmdb_id))}`);
+  void nextTick(() => {
+    const dialog = detailDialog.value;
+    if (!dialog || dialog.open || !selected.value) return;
+    if (typeof dialog.showModal === 'function') dialog.showModal();
+    else dialog.setAttribute('open', '');
+  });
+  void loadDetail();
+}
+
+async function loadDetail(): Promise<void> {
+  const item = selected.value;
+  const signal = detailController?.signal;
+  if (!item || !signal || signal.aborted || detailLoading.value) return;
+  loadDetailError.value = '';
+  // Negative ids identify historic library snapshots, not TMDB titles.
+  const local = tab.value !== 'search';
+  if (local && !item.id) return;
   detailLoading.value = true;
   try {
-    const response = await getApi<MediaItem>(`/requests/tmdb/${encodeURIComponent(item.media_type)}/${encodeURIComponent(String(item.media_id || item.tmdb_id))}?media_source=${encodeURIComponent(item.media_source || 'themoviedb')}`);
-    const detail: MediaItem = response.data || ({} as MediaItem);
-    // Keep the rich search card metadata when a MoviePilot build returns a
-    // sparse detail object (some versions echo only media_id/title).
-    const merged = {
+    const path = local
+      ? `/requests/${item.id}`
+      : `/requests/tmdb/${encodeURIComponent(item.media_type)}/${encodeURIComponent(String(item.media_id || item.tmdb_id))}?media_source=${encodeURIComponent(item.media_source || 'themoviedb')}`;
+    const { data } = await getApi<MediaItem>(path, signal);
+    if (signal.aborted || !data) return;
+    if (local && selected.value !== item) return;
+    // Some MoviePilot versions echo only media_id/title; retain card metadata.
+    selected.value = {
       ...item,
-      ...detail,
-      title: detail.title && detail.title !== String(item.media_id || item.tmdb_id) ? detail.title : item.title,
-      original_title: detail.original_title || item.original_title,
-      poster_url: detail.poster_url || item.poster_url,
-      backdrop_url: detail.backdrop_url || item.backdrop_url,
-      overview: detail.overview || item.overview,
-      season_info: detail.season_info?.length ? detail.season_info : item.season_info,
-      episodes_info: detail.episodes_info && Object.keys(detail.episodes_info as any).length ? detail.episodes_info : item.episodes_info,
+      ...data,
+      // A subscription can complete while the slower metadata request runs.
+      ...(selected.value?.id && selected.value.status === 'pending' && !local ? {
+        id: selected.value.id, status: selected.value.status, season_numbers: selected.value.season_numbers,
+      } : {}),
+      title: data.title && data.title !== String(item.media_id || item.tmdb_id) ? data.title : item.title,
+      original_title: data.original_title || item.original_title,
+      poster_url: data.poster_url || item.poster_url,
+      backdrop_url: data.backdrop_url || item.backdrop_url,
+      overview: data.overview || item.overview,
+      season_info: data.season_info?.length ? data.season_info : item.season_info,
+      episodes_info: data.episodes_info && Object.keys(data.episodes_info).length ? data.episodes_info : item.episodes_info,
     };
-    selected.value = merged;
-    if (merged.media_type === 'tv' && !selectedSeasons.value.length) selectedSeasons.value = seasonEntries.value.map(s => s.number);
   } catch (error) {
-    detailError.value = detailErrorMessage(error, '作品详情加载失败，请稍后重试。');
+    if (!signal.aborted) loadDetailError.value = detailErrorMessage(error, '详情加载失败。');
   } finally {
-    detailLoading.value = false;
+    if (!signal.aborted) detailLoading.value = false;
   }
 }
 
-async function changeTab(nextTab: RequestTab): Promise<void> {
+function changeTab(nextTab: RequestTab): void {
+  if (tab.value === nextTab) return;
   clearMessages();
+  closeDetailDialog();
+  if (loading.value) resetSearch();
   tab.value = nextTab;
-  if (nextTab !== 'search') await loadLists();
-}
-
-function formatReleaseDate(item: MediaItem): string {
-  return item.release_date || (item.year ? String(item.year) : '—');
-}
-
-function formatRating(value: number | null | undefined): string {
-  return typeof value === 'number' && Number.isFinite(value) ? `${value.toFixed(1)} / 10` : '—';
-}
-
-function formatRuntime(value: number | null | undefined): string {
-  const minutes = Number(value || 0);
-  if (!minutes) return '—';
-  const hours = Math.floor(minutes / 60);
-  const rest = minutes % 60;
-  return hours ? `${hours} 小时 ${rest} 分钟` : `${rest} 分钟`;
-}
-
-function toggleSeason(season: number): void {
-  const opening = !expandedSeasons.value.includes(season);
-  expandedSeasons.value = expandedSeasons.value.includes(season)
-    ? expandedSeasons.value.filter((value) => value !== season)
-    : [...expandedSeasons.value, season];
-  if (opening) void loadSeasonEpisodes(season);
-}
-
-async function loadSeasonEpisodes(season: number): Promise<void> {
-  const item = selected.value;
-  if (!item?.id || item.media_type !== 'tv') return;
-  const cached = Array.isArray(item.episodes_info)
-    ? item.episodes_info.filter((ep: any) => Number(ep?.season_number ?? ep?.season ?? 1) === season)
-    : Array.isArray((item.episodes_info as any)?.[String(season)])
-      ? (item.episodes_info as any)[String(season)]
-      : [];
-  if (cached.length && cached.every((ep: any) => String(ep?.name || ep?.title || '').trim())) return;
-  seasonLoading.value[season] = true;
-  try {
-    const response = await getApi<any[]>(`/requests/${encodeURIComponent(String(item.id))}/season/${season}`);
-    const next = { ...(item.episodes_info && !Array.isArray(item.episodes_info) ? item.episodes_info : {}) } as Record<string, any[]>;
-    next[String(season)] = response.data || [];
-    item.episodes_info = next;
-    if (selected.value === item) selected.value = { ...item };
-  } catch { /* the season row remains usable when episode loading fails */ }
-  finally { seasonLoading.value[season] = false; }
-}
-
-function seasonRows(item: MediaItem): Array<{ number: number; name: string; episodeCount: number; overview?: string; airDate?: string; posterUrl?: string }> {
-  const rawInfo: any = item.season_info;
-  const source = Array.isArray(rawInfo) ? rawInfo : rawInfo && typeof rawInfo === 'object' ? Object.entries(rawInfo).map(([k, v]: any) => ({ season_number: v?.season_number ?? k, ...v })) : [];
-  const rows = source.map((s: any) => ({
-    number: Number(s.season_number ?? 0),
-    name: s.name || `第 ${Number(s.season_number ?? 0)} 季`,
-    episodeCount: Number(s.episode_count || 0),
-    overview: s.overview,
-    airDate: s.air_date,
-    posterUrl: s.poster_url || s.poster_path,
-  })).filter((s) => Number.isFinite(s.number));
-  if (rows.length) return rows.sort((a, b) => a.number - b.number);
-  const count = Number(item.seasons || 0);
-  return Array.from({ length: count }, (_, i) => ({ number: i + 1, name: `第 ${i + 1} 季`, episodeCount: i === 0 ? Number(item.episodes || 0) : 0 }));
-}
-
-function episodeRows(item: MediaItem, season: number, count: number) {
-  const info: any = item.episodes_info;
-  const actual = Array.isArray(info)
-    ? info.filter((ep: any) => Number(ep?.season_number ?? ep?.season ?? 1) === season)
-    : info?.[String(season)] || [];
-  return actual;
+  listLimit.value = PAGE_SIZE;
+  // All tabs and search badges use the same response. Share in-flight reads.
+  if (nextTab !== 'search' && !listsLoading.value && (listsError.value || Date.now() - listsUpdatedAt > 30_000)) {
+    void loadLists();
+  }
 }
 
 function seasonLabel(item: MediaItem): string {
-  const values = Array.isArray((item as any).season_numbers) ? (item as any).season_numbers : [];
+  const values = item.season_numbers || [];
   return values.map((s: unknown) => `第 ${s} 季`).join('、');
 }
 
-async function submitRequest(seasonsOverride?: number[]): Promise<void> {
+async function submitRequest(seasons: number[] = []): Promise<void> {
   const item = selected.value;
-  if (!item || submitting.value) return;
-  if (Array.isArray(seasonsOverride)) selectedSeasons.value = seasonsOverride;
-  if (!online.value) {
-    detailError.value = '当前处于离线状态，提交操作已禁用。';
-    return;
-  }
-  if (!csrfToken.value) {
-    detailError.value = '缺少 CSRF 凭据，请刷新页面重试。';
-    return;
-  }
-  // A season heart on an existing request adds that season through the
-  // dedicated endpoint instead of creating a duplicate request.
-  if (Array.isArray(seasonsOverride) && seasonsOverride.length === 1 && item.id && selectedState.value === 'pending') {
-    submitting.value = true;
-    try {
-      await postApi<MediaItem>(`/requests/${encodeURIComponent(String(item.id))}/season/${encodeURIComponent(String(seasonsOverride[0]))}`, {}, csrfToken.value);
-      detailNotice.value = '已提交该季订阅。';
-      await loadLists();
-    } catch (error) {
-      detailError.value = error instanceof Error ? error.message : '订阅该季失败，请稍后重试。';
-    } finally {
-      submitting.value = false;
-    }
-    return;
-  }
-  if (selectedState.value === 'pending' || selectedState.value === 'library') {
-    detailError.value = `该作品${selectedState.value === 'pending' ? '已提交求片' : '已入库'}，无需重复提交。`;
-    return;
-  }
-  clearMessages();
+  const signal = detailController?.signal;
+  if (!item || !signal || submitting.value || signal.aborted || !online.value || !csrfToken.value) return;
+  const existingId = item.id ?? selectedRequest.value?.id;
+  const addSeason = selectedState.value === 'pending' && existingId && seasons.length === 1;
+  if (selectedState.value === 'library' || (selectedState.value === 'pending' && !addSeason)) return;
   detailError.value = '';
-  detailLoginExpired.value = false;
+  detailNotice.value = '';
   const key = recordKey(item);
-  if (requestKey.value === key) return;
-  requestKey.value = key;
-  submitting.value = true;
+  submittingKeys.value.add(key);
   try {
-    const seasons = item.media_type === 'tv'
-      ? (Array.isArray(seasonsOverride) && seasonsOverride.length ? seasonsOverride : selectedSeasons.value)
-      : [];
-    await postApi<MediaItem>('/requests', { tmdb_id: item.tmdb_id, media_id: item.media_id || String(item.tmdb_id), media_source: item.media_source || 'themoviedb', media_type: item.media_type, seasons, note: note.value, detail: item }, csrfToken.value);
-    detailNotice.value = '求片已提交，状态已更新为进行中。';
-    await loadLists();
+    const response = addSeason
+      ? await postApi<MediaItem>(`/requests/${existingId}/season/${seasons[0]}`, {}, csrfToken.value)
+      : await postApi<MediaItem>('/requests', {
+          tmdb_id: item.tmdb_id, media_id: item.media_id || String(item.tmdb_id),
+          media_source: item.media_source || 'themoviedb', media_type: item.media_type,
+          seasons, note: note.value, detail: item,
+        }, csrfToken.value);
+    // Writes may finish after the dialog closes. Refresh the shared list,
+    // but never show the previous item's response in a new dialog.
+    if (!signal.aborted && selected.value) {
+      selected.value = { ...selected.value, ...response.data };
+      detailNotice.value = addSeason ? `第 ${seasons[0]} 季已订阅。` : '求片已提交。';
+    }
+    if (!lifetime.signal.aborted) await loadLists();
   } catch (error) {
-    requestKey.value = '';
+    if (signal.aborted) return;
     if (error instanceof ApiError && error.status === 401) {
       detailLoginExpired.value = true;
       detailError.value = '登录已失效，请重新登录。';
-    } else if (error instanceof ApiError && error.status === 400) {
-      detailError.value = error.message || '请求无效，请检查备注后重试。';
-    } else if (error instanceof ApiError && error.status >= 500) {
-      detailError.value = '服务暂时不可用，请稍后重试。';
-    } else if (!online.value) {
-      detailError.value = '当前离线，提交操作已取消。';
     } else {
       detailError.value = error instanceof Error ? error.message : '提交失败，请稍后重试。';
     }
   } finally {
-    submitting.value = false;
-  }
-}
-
-async function subscribeSeason(season: number): Promise<void> {
-  const item = selected.value;
-  if (!item || item.media_type !== 'tv' || submitting.value) return;
-  if (!online.value || !csrfToken.value) {
-    detailError.value = '当前无法订阅，请刷新页面后重试。';
-    return;
-  }
-  if (itemRequestState(item) !== 'pending' || !item.id) {
-    await submitRequest([season]);
-    return;
-  }
-  submitting.value = true;
-  detailError.value = '';
-  try {
-    const response = await postApi<MediaItem>(`/requests/${encodeURIComponent(String(item.id))}/season/${season}`, {}, csrfToken.value);
-    Object.assign(item, response.data || {});
-    selected.value = { ...item };
-    detailNotice.value = `第 ${season} 季已订阅。`;
-    await loadLists();
-  } catch (error) {
-    detailError.value = error instanceof Error ? error.message : '订阅失败，请稍后重试。';
-  } finally {
-    submitting.value = false;
+    submittingKeys.value.delete(key);
   }
 }
 
@@ -598,20 +446,37 @@ onMounted(async () => {
   window.addEventListener('online', updateOnlineState);
   window.addEventListener('offline', updateOnlineState);
   window.addEventListener('popstate', closeDetailDialog);
+  if (props.bootstrap.selected) select(props.bootstrap.selected);
+  const { signal } = lifetime;
   try {
-    const csrf = await getApi<{ csrf_token: string }>('/auth/csrf');
-    csrfToken.value = csrf.data?.csrf_token || '';
-  } catch (error) {
-    handleError(error, '无法建立安全会话，请刷新页面重试。');
-  }
-  try {
-    const account = await getApi<{ is_friend?: boolean }>('/account');
+    const account = await getApi<{ is_friend?: boolean; csrf_token: string }>('/account', signal);
+    if (signal.aborted) return;
     isFriend.value = Boolean(account.data?.is_friend);
-  } catch { /* account data is optional for request navigation */ }
-  void loadLists();
+    csrfToken.value = account.data?.csrf_token || csrfToken.value;
+  } catch (error) {
+    if (signal.aborted) return;
+    if (error instanceof ApiError && error.status === 401) {
+      handleError(error, '登录已失效。');
+      return;
+    }
+  }
+  if (!csrfToken.value) {
+    try {
+      const csrf = await getApi<{ csrf_token: string }>('/auth/csrf', signal);
+      if (signal.aborted) return;
+      csrfToken.value = csrf.data?.csrf_token || '';
+    } catch (error) {
+      if (signal.aborted) return;
+      handleError(error, '无法建立安全会话，请刷新页面重试。');
+    }
+  }
+  if (!listsLoading.value && !listsRequestSucceeded.value) void loadLists();
 });
 
 onBeforeUnmount(() => {
+  lifetime.abort();
+  listsController?.abort();
+  searchController?.abort();
   window.removeEventListener('online', updateOnlineState);
   window.removeEventListener('offline', updateOnlineState);
   window.removeEventListener('popstate', closeDetailDialog);
@@ -630,10 +495,15 @@ onBeforeUnmount(() => {
       <header v-if="standalone" class="portal-header bar">
         <button class="back-button" type="button" aria-label="返回上一页" title="返回上一页" @click="goBack"><ArrowLeft :size="20" /></button>
         <h1 class="portal-brand"><img :src="'/static/brand-logo.png'" alt=""><span>求片中心</span></h1>
-        <div class="actions"><button class="link" type="button" :disabled="listsLoading || !online" @click="loadLists"><LoaderCircle v-if="listsLoading" class="spin" :size="15" /><RefreshCw v-else :size="15" />{{ listsLoading ? '刷新中' : '刷新' }}</button><button class="link" type="button" :disabled="logoutBusy || !online" @click="logout"><LogOut :size="15" />退出登录</button></div>
+        <div class="actions"><button class="link" type="button" :disabled="listsLoading || !online" @click="loadLists"><LoaderCircle v-if="listsLoading" class="spin" :size="15" /><RefreshCw v-else :size="15" />{{ listsLoading ? '刷新中' : '刷新' }}</button><button class="link" type="button" :disabled="logoutBusy || !online || !csrfToken" @click="logout"><LogOut :size="15" />退出登录</button></div>
       </header>
 
       <div v-if="errorMessage" class="msg error vue-feedback" role="alert"><AlertCircle :size="18" aria-hidden="true" /><span>{{ errorMessage }}</span><a v-if="loginExpired" href="/login" class="button-link">重新登录</a></div>
+      <div v-if="listsError" class="msg error vue-feedback" role="alert">
+        <AlertCircle :size="18" aria-hidden="true" /><span>{{ listsError }}</span>
+        <a v-if="listsLoginExpired" href="/login" class="button-link">重新登录</a>
+        <button v-else class="secondary sm" type="button" :disabled="!online" @click="loadLists">重试</button>
+      </div>
       <div v-if="successMessage" class="msg notice vue-feedback" role="status"><CheckCircle2 :size="18" aria-hidden="true" /><span>{{ successMessage }}</span></div>
       <p v-if="!online" class="msg notice vue-feedback" role="status"><WifiOff :size="18" aria-hidden="true" /><span>当前离线，仅显示已加载数据；写入操作已禁用。</span></p>
 
@@ -659,11 +529,10 @@ onBeforeUnmount(() => {
         <section v-else-if="results.length" class="vue-request-results">
           <div class="vue-section-heading"><h2>搜索结果</h2><span class="muted small">{{ results.length }} 个结果</span></div>
           <div class="result-grid portal-poster-grid">
-            <article v-for="item in results" :key="recordKey(item)" class="result-card vue-result-card portal-poster-card" role="button" tabindex="0" @click="select(item)" @keydown.enter.prevent="select(item)">
-              <img class="poster" :src="poster(item)" :alt="item.title" loading="lazy">
+            <article v-for="item in visibleResults" :key="recordKey(item)" class="result-card vue-result-card portal-poster-card" role="button" tabindex="0" @click="select(item)" @keydown.enter.self.prevent="select(item)">
+              <img class="poster" :src="poster(item)" :alt="item.title" loading="lazy" decoding="async">
               <span class="mp-type-chip">{{ mediaLabel(item) }}</span>
               <span v-if="statusLabel(itemRequestState(item))" :class="['mp-status-chip', statusClass(itemRequestState(item))]">{{ statusLabel(itemRequestState(item)) }}</span>
-              <span v-else-if="libraryStateLabel(item)" class="mp-status-chip">{{ libraryStateLabel(item) }}</span>
               <span v-if="item.rating" class="mp-rating-chip">{{ Number(item.rating).toFixed(1) }}</span>
               <div class="media-card-overlay">
                 <span class="media-card-year">{{ item.year || '' }}</span>
@@ -673,32 +542,56 @@ onBeforeUnmount(() => {
               </div>
             </article>
           </div>
+          <button v-if="resultLimit < results.length" type="button" class="secondary request-more" @click="resultLimit += PAGE_SIZE">
+            加载更多（{{ resultLimit }} / {{ results.length }}）
+          </button>
         </section>
       </template>
 
       <template v-else>
         <section class="card vue-request-list-panel">
-          <div class="vue-section-heading"><div><h2>{{ listTitle }}</h2><p class="hint">仅显示当前账户可见的求片记录。</p></div><button class="secondary sm" type="button" :disabled="listsLoading" @click="loadLists"><LoaderCircle v-if="listsLoading" class="spin" :size="15" /><RefreshCw v-else :size="15" />刷新</button></div>
+          <div class="vue-section-heading"><div><h2>{{ listTitle }}</h2><p class="hint">仅显示当前账户可见的求片记录。</p></div><button class="secondary sm" type="button" :disabled="listsLoading || !online" @click="loadLists"><LoaderCircle v-if="listsLoading" class="spin" :size="15" /><RefreshCw v-else :size="15" />刷新</button></div>
           <div v-if="listsLoading && !activeList.length" class="vue-state compact" role="status"><LoaderCircle class="spin" :size="21" /><span>正在加载列表…</span></div>
-          <div v-else-if="!activeList.length" class="vue-state compact"><Film :size="24" /><span>{{ listEmpty }}</span></div>
-          <div v-else class="request-list mp-subscribe-grid">
-            <article v-for="item in activeList" :key="item.id || recordKey(item)" class="request-item portal-request-item" role="button" tabindex="0" @click="select(item)" @keydown.enter.prevent="select(item)">
-              <div class="subscribe-card-image"><img class="poster" :src="poster(item)" :alt="item.title" loading="lazy"><span class="mp-type-chip">{{ mediaLabel(item) }}</span></div><div class="subscribe-card-content"><h3>{{ item.title || '未命名媒体' }}</h3><p class="subscribe-card-meta">{{ item.year || '年份未知' }}<span v-if="item.media_type === 'tv' && seasonLabel(item)"> · {{ seasonLabel(item) }}</span></p><span :class="['subscribe-state-pill', statusClass(itemRequestState(item))]">{{ item.moviepilot_subscribe_state === 'S' ? '已暂停' : statusLabel(itemRequestState(item)) || '已提交' }}</span><p v-if="item.note" class="hint">{{ item.note }}</p><p v-if="tab === 'rejected' && item.rejection_reason" class="hint">{{ item.rejection_reason }}</p><a v-if="tab === 'rejected'" class="button-link" :href="`/requests?tab=search&mode=${item.media_type}&query=${encodeURIComponent(item.title)}`" @click.stop>重新搜索</a></div>
+          <div v-else-if="!activeList.length && !listsError" class="vue-state compact"><Film :size="24" /><span>{{ listEmpty }}</span></div>
+          <div v-else-if="activeList.length" class="request-list mp-subscribe-grid">
+            <article v-for="item in visibleList" :key="item.id || recordKey(item)" class="request-item portal-request-item" role="button" tabindex="0" @click="select(item)" @keydown.enter.self.prevent="select(item)">
+              <div class="subscribe-card-image"><img class="poster" :src="poster(item)" :alt="item.title" loading="lazy" decoding="async"><span class="mp-type-chip">{{ mediaLabel(item) }}</span></div><div class="subscribe-card-content"><h3>{{ item.title || '未命名媒体' }}</h3><p class="subscribe-card-meta">{{ item.year || '年份未知' }}<span v-if="item.media_type === 'tv' && seasonLabel(item)"> · {{ seasonLabel(item) }}</span></p><span :class="['subscribe-state-pill', statusClass(itemRequestState(item))]">{{ item.moviepilot_subscribe_state === 'S' ? '已暂停' : statusLabel(itemRequestState(item)) || '已提交' }}</span><p v-if="item.note" class="hint">{{ item.note }}</p><p v-if="tab === 'rejected' && item.rejection_reason" class="hint">{{ item.rejection_reason }}</p><a v-if="tab === 'rejected'" class="button-link" :href="`/requests?tab=search&mode=${item.media_type}&query=${encodeURIComponent(item.title)}`" @click.stop>重新搜索</a></div>
             </article>
           </div>
+          <button v-if="listLimit < activeList.length" type="button" class="secondary request-more" @click="listLimit += PAGE_SIZE">
+            加载更多（{{ listLimit }} / {{ activeList.length }}）
+          </button>
         </section>
       </template>
 
-      <!-- Media Detail Modal - MoviePilot Style -->
-      <MediaDetailView
-        v-if="detailVisible && selected"
-        :media-item="selected"
-        @close="closeDetailDialog"
-        @subscribe="submitRequest"
-        @subscribe-season="subscribeSeason"
-      />
+      <dialog v-if="selected" ref="detailDialog" class="portal-media-dialog" :aria-label="selected.title" @cancel.prevent="closeDetailDialog">
+        <MediaDetailView
+          :key="detailVersion"
+          v-model:note="note"
+          :media-item="selected"
+          :request-id="selected.id ?? selectedRequest?.id"
+          :requested-seasons="selected.season_numbers ?? selectedRequest?.season_numbers"
+          :request-state="selectedState"
+          :loading="detailLoading"
+          :load-error="loadDetailError"
+          :submitting="submitting"
+          :disabled="!online || !csrfToken || detailLoginExpired"
+          :error="detailError"
+          :notice="detailNotice"
+          :login-expired="detailLoginExpired"
+          @close="closeDetailDialog"
+          @retry="loadDetail"
+          @subscribe="submitRequest"
+        />
+      </dialog>
     </section>
     <MobileBottomNav :items="visiblePortalNav" active-path="/requests" aria-label="用户中心导航" />
   </div>
 </template>
 
+<style scoped>
+.request-more {
+  display: block;
+  margin: 1rem auto 0;
+}
+</style>

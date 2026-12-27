@@ -2,6 +2,7 @@
 
 import fnmatch
 import asyncio
+import hashlib
 import json
 import logging
 import secrets
@@ -12,7 +13,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import case, delete, func, inspect, or_, select, update
+from sqlalchemy import case, delete, func, inspect, or_, select, tuple_, update
+from sqlalchemy.orm import load_only
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
@@ -49,7 +51,8 @@ from .moviepilot import MoviePilotClient, MoviePilotError
 logger = logging.getLogger(__name__)
 _settings = get_settings()
 
-_PLAYBACK_PROCESS_ID = uuid4().hex[:12]
+_PLAYBACK_POLL_CONCURRENCY = 4
+_playback_poll_lock = asyncio.Lock()
 _playback_lock = asyncio.Lock()
 _user_sync_lock = asyncio.Lock()
 _user_mutation_lock = asyncio.Lock()
@@ -58,7 +61,12 @@ _user_mutation_lock = asyncio.Lock()
 # TMDB ID 链接，避免同一作品在短时间内反复建立 HTTP 连接。
 _TMDB_DETAILS_TTL = 60.0
 _tmdb_details_cache: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
-_moviepilot_exists_cache: dict[tuple[str, str, str], tuple[float, bool | None]] = {}
+_MOVIEPILOT_EXISTS_TTL = 60.0
+_MOVIEPILOT_EXISTS_TIMEOUT = 3.0
+_MOVIEPILOT_EXISTS_LIMIT = 1024
+_MoviePilotKey = tuple[bytes, str, str, str]
+_moviepilot_exists_cache: dict[_MoviePilotKey, tuple[float, bool]] = {}
+_moviepilot_exists_pending: dict[_MoviePilotKey, asyncio.Future[bool | None]] = {}
 _moviepilot_exists_sem = asyncio.Semaphore(4)
 
 # 海报和通知不能阻塞“确认入库”这个关键操作。按服务器/作品去重，避免
@@ -138,10 +146,11 @@ class _PlaybackAccumulator:
     watched_seconds: float
     started_at: datetime
     last_seen_at: datetime
+    ended_at: datetime | None = None
 
 
 _playback_cache: dict[tuple[int, str, str], _PlaybackAccumulator] = {}
-_playback_generations: dict[tuple[int, str, str], int] = {}
+_pending_playback: dict[str, _PlaybackAccumulator] = {}
 _deleted_playback_users: set[tuple[int, str]] = set()
 
 
@@ -881,11 +890,14 @@ async def _record_playback(
     title, series = session_display_title(session)
     now = utcnow()
     record = _playback_cache.get(base_key)
+    if record is not None and record.ended_at is not None:
+        # 上次结束已确认但提交失败，此时同作品重播不能续写旧段。
+        _pending_playback[record.session_key] = record
+        record = None
     if record is None:
-        generation = _playback_generations.get(base_key, 0) + 1
-        _playback_generations[base_key] = generation
+        # Emby 换集、重播都会复用会话 ID；每段聚合只生成一次独立的历史键。
         record = _PlaybackAccumulator(
-            session_key=f"{_PLAYBACK_PROCESS_ID}:{server.id}:{session_id}:{generation}",
+            session_key=uuid4().hex,
             server_id=server.id,
             emby_user_id=session.get("UserId") or "",
             username=session.get("UserName") or "未知",
@@ -921,7 +933,7 @@ async def _record_playback(
 
 
 async def _flush_playback_entries(
-    db: AsyncSession, entries: list[_PlaybackAccumulator], *, ended_at: datetime | None = None
+    db: AsyncSession, entries: list[_PlaybackAccumulator]
 ) -> int:
     """一次性把内存聚合结果写入历史表。"""
     entries = [entry for entry in entries if not playback_user_deleted(entry.server_id, entry.emby_user_id)]
@@ -946,7 +958,7 @@ async def _flush_playback_entries(
                 watched_seconds=entry.watched_seconds,
                 started_at=entry.started_at,
                 last_seen_at=entry.last_seen_at,
-                ended_at=ended_at or entry.last_seen_at,
+                ended_at=entry.ended_at,
             )
         )
         if hasattr(db, "execute"):
@@ -969,62 +981,110 @@ async def _flush_playback_entries(
     return len(entries)
 
 
+async def _finish_playback(db: AsyncSession, keys: list[tuple[int, str, str]]) -> int:
+    """调用方持有播放锁。历史与用户累计一起提交，失败保留原记录供重试。"""
+    if not keys and not _pending_playback:
+        return 0
+    entries = list(_pending_playback.values())
+    now = utcnow()
+    for key in keys:
+        entry = _playback_cache[key]
+        entry.ended_at = entry.ended_at or now
+        entries.append(entry)
+    try:
+        count = await _flush_playback_entries(db, entries)
+    except (Exception, asyncio.CancelledError):
+        await db.rollback()
+        raise
+    _pending_playback.clear()
+    for key in keys:
+        del _playback_cache[key]
+    return count
+
+
 async def poll_sessions_by_server(db: AsyncSession) -> SessionPollResult:
-    """主动从每台启用的 Emby 获取会话并累计播放历史。"""
-    live: list[LiveSession] = []
+    """启动轮询与定时轮询不能交错写回旧快照，网络等待不占用用户删除锁。"""
+    async with _playback_poll_lock:
+        return await _poll_sessions(db)
+
+
+async def _poll_sessions(db: AsyncSession) -> SessionPollResult:
     servers = (await db.scalars(select(Server).where(Server.enabled.is_(True)))).all()
-    enabled_server_ids = {server.id for server in servers}
-    successful_server_ids: set[int] = set()
+    by_id = {server.id: server for server in servers}
+    semaphore = asyncio.Semaphore(_PLAYBACK_POLL_CONCURRENCY)
 
+    async def fetch(server: Server) -> tuple[list[dict[str, Any]], list[LiveSession]]:
+        # 子任务只做网络读取和解析，不能并发使用调用方的 AsyncSession。
+        async with semaphore, client_for(server) as client:
+            playing = [row for row in await client.list_sessions() if row.get("NowPlayingItem")]
+            return playing, _extract_sessions(server, playing)
+
+    fetched = await asyncio.gather(*(fetch(server) for server in servers), return_exceptions=True)
+    successful: set[int] = set()
+    seen: set[tuple[int, str, str]] = set()
+    live: list[LiveSession] = []
     async with _playback_lock:
-        for server in servers:
-            try:
-                async with client_for(server) as client:
-                    raw_sessions = await client.list_sessions()
-                    now = utcnow()
-                    if server.last_ok_at is None or now - as_utc(server.last_ok_at) >= timedelta(minutes=5):
-                        server.last_ok_at = now
-                    if server.last_error is not None:
-                        server.last_error = None
-                    successful_server_ids.add(server.id)
+        now = utcnow()
+        for server, result in zip(servers, fetched):
+            if isinstance(result, BaseException):
+                if not isinstance(result, Exception):
+                    raise result
+                error = str(result) if isinstance(result, (EmbyError, ValueError)) else type(result).__name__
+                if server.last_error != error:
+                    server.last_error = error
+                logger.warning("轮询 %s 失败: %s", server.name, error)
+                continue
+            if server.last_ok_at is None or now - as_utc(server.last_ok_at) >= timedelta(minutes=5):
+                server.last_ok_at = now
+            if server.last_error is not None:
+                server.last_error = None
+            successful.add(server.id)
+            playing, entries = result
+            for session, entry in zip(playing, entries):
+                if playback_user_deleted(server.id, entry.emby_user_id):
+                    continue
+                if entry.session_id:
+                    seen.add((server.id, str(entry.session_id), str(entry.item_id or "unknown")))
+                await _record_playback(db, server, session)
+                live.append(entry)
 
-                    playing = [s for s in raw_sessions if s.get("NowPlayingItem")
-                               and not playback_user_deleted(server.id, str(s.get("UserId") or ""))]
-                    seen_keys: set[tuple[int, str, str]] = set()
-                    for session in playing:
-                        item = session.get("NowPlayingItem") or {}
-                        session_id = session.get("Id")
-                        if session_id:
-                            seen_keys.add(
-                                (server.id, str(session_id), str(item.get("Id") or "unknown"))
-                            )
-                        await _record_playback(db, server, session)
-
-                    # A successful poll with no longer-playing sessions is an
-                    # explicit end signal for this server.
-                    ended_keys = [
-                        key
-                        for key in list(_playback_cache)
-                        if key[0] == server.id and key not in seen_keys
-                    ]
-                    ended = [_playback_cache.pop(key) for key in ended_keys]
-                    await _flush_playback_entries(db, ended, ended_at=now)
-
-                    server_live = _extract_sessions(server, playing)
-                    for entry in server_live:
-                        reason = await _enforce_client_policy(db, client, server, entry)
-                        entry.blocked_reason = reason
-                    live.extend(server_live)
-            except (EmbyError, ValueError) as exc:
-                server.last_error = str(exc)
-                logger.warning("轮询 %s 失败: %s", server.name, exc)
-
+        # 仅成功服务器的空结果表示播放结束；失败服务器保留上轮聚合和仪表盘缓存。
+        await _finish_playback(db, [
+            key for key, entry in _playback_cache.items()
+            if entry.ended_at is not None or (key[0] in successful and key not in seen)
+        ])
         if db.dirty or db.new or db.deleted:
             await db.commit()
+
+    identities = {(entry.server_id, entry.emby_user_id) for entry in live if entry.emby_user_id}
+    if identities:
+        users = (await db.scalars(
+            select(ManagedUser).where(
+                tuple_(ManagedUser.server_id, ManagedUser.emby_user_id).in_(identities),
+                ManagedUser.client_policy_mode != "off",
+            ).options(load_only(
+                ManagedUser.server_id, ManagedUser.emby_user_id, ManagedUser.username,
+                ManagedUser.client_policy_mode, ManagedUser.client_policy_list,
+            ))
+        )).all()
+        policies = {(user.server_id, user.emby_user_id): user for user in users}
+        violations: dict[int, list[tuple[LiveSession, ManagedUser]]] = {}
+        for entry in live:
+            user = policies.get((entry.server_id, entry.emby_user_id))
+            if user and client_violates_policy(user, entry.client, entry.device_name):
+                violations.setdefault(entry.server_id, []).append((entry, user))
+        for server_id, group in violations.items():
+            server = by_id[server_id]
+            try:
+                async with client_for(server) as client:
+                    for entry, user in group:
+                        entry.blocked_reason = await _enforce_client_policy(db, client, server, entry, user)
+            except (EmbyError, ValueError) as exc:
+                logger.warning("执行 %s 播放策略失败: %s", server.name, exc)
     return SessionPollResult(
-        live=live,
-        successful_server_ids=successful_server_ids,
-        enabled_server_ids=enabled_server_ids,
+        live=[entry for entry in live if not playback_user_deleted(entry.server_id, entry.emby_user_id)],
+        successful_server_ids=successful,
+        enabled_server_ids=set(by_id),
     )
 
 
@@ -1065,8 +1125,7 @@ async def process_webhook_event(
                 and key[1] == session_id
                 and (not item_id or key[2] == item_id)
             ]
-            entries = [_playback_cache.pop(key) for key in matching]
-            await _flush_playback_entries(db, entries, ended_at=utcnow())
+            await _finish_playback(db, matching)
             return {
                 "kind": kind,
                 "session": None,
@@ -1081,45 +1140,38 @@ async def process_webhook_event(
         entries = _extract_sessions(server, [session])
         entry = entries[0] if entries else None
 
-        # Client restrictions are enforced once at playback start.  Progress
-        # webhooks only update the accumulator and never issue repeated stops.
-        if entry is not None and kind == "start":
-            user = await db.scalar(
-                select(ManagedUser).where(
-                    ManagedUser.server_id == server.id,
-                    ManagedUser.emby_user_id == entry.emby_user_id,
-                )
+    # 只在开始时执行客户端策略，网络调用不占用播放锁。
+    if entry is not None and kind == "start":
+        user = await db.scalar(
+            select(ManagedUser).where(
+                ManagedUser.server_id == server.id,
+                ManagedUser.emby_user_id == entry.emby_user_id,
             )
-            if user is not None and user.client_policy_mode != "off":
-                try:
-                    async with client_for(server) as client:
-                        entry.blocked_reason = await _enforce_client_policy(
-                            db, client, server, entry
-                        )
-                except EmbyError as exc:
-                    logger.warning(
-                        "Webhook 客户端策略执行失败 server=%s error_type=%s",
-                        server.name,
-                        type(exc).__name__,
-                    )
-                if db.dirty or db.new or db.deleted:
-                    await db.commit()
+        )
+        if user is not None and client_violates_policy(user, entry.client, entry.device_name):
+            try:
+                async with client_for(server) as client:
+                    entry.blocked_reason = await _enforce_client_policy(db, client, server, entry, user)
+            except EmbyError as exc:
+                logger.warning(
+                    "Webhook 客户端策略执行失败 server=%s error_type=%s",
+                    server.name,
+                    type(exc).__name__,
+                )
 
-        return {
-            "kind": kind,
-            "session": entry,
-            "ended_keys": [],
-            "session_id": session_id,
-            "item_id": item_id or None,
-        }
+    return {
+        "kind": kind,
+        "session": entry,
+        "ended_keys": [],
+        "session_id": session_id,
+        "item_id": item_id or None,
+    }
 
 
 async def flush_playback_cache(db: AsyncSession) -> int:
     """正常退出时结束并刷入所有内存播放会话。"""
-    async with _playback_lock:
-        entries = list(_playback_cache.values())
-        _playback_cache.clear()
-        return await _flush_playback_entries(db, entries, ended_at=utcnow())
+    async with _playback_poll_lock, _playback_lock:
+        return await _finish_playback(db, list(_playback_cache))
 
 
 async def reset_open_playback_records(db: AsyncSession) -> int:
@@ -1162,14 +1214,9 @@ async def _enforce_client_policy(
     client: EmbyClient,
     server: Server,
     entry: LiveSession,
+    user: ManagedUser,
 ) -> str | None:
-    user = await db.scalar(
-        select(ManagedUser).where(
-            ManagedUser.server_id == server.id,
-            ManagedUser.emby_user_id == entry.emby_user_id,
-        )
-    )
-    if user is None or not client_violates_policy(user, entry.client, entry.device_name):
+    if playback_user_deleted(server.id, entry.emby_user_id):
         return None
 
     label = entry.client or entry.device_name or "未知客户端"
@@ -1205,40 +1252,34 @@ async def _enforce_client_policy(
     if not done:
         detail = "；".join(failed) or "未知原因"
         logger.warning("阻断 %s 的 %s 全部失败: %s", user.username, label, detail)
+        summary = f"但阻断失败：{detail}"
+        message = f"阻断未生效：{detail}"
+        reason = f"阻断失败：{detail}"
+    else:
+        summary = "，".join(done)
+        if failed:
+            summary += f"（{'；'.join(failed)}）"
+        message = f"{summary}。"
+        reason = f"已阻断：{label}（{summary}）"
+
+    # 远程操作期间用户可能已删除，不能在清理之后重新写回该用户的日志。
+    async with _playback_lock:
+        if playback_user_deleted(server.id, entry.emby_user_id):
+            return None
         await log_action(
             db,
-            "client_block_failed",
-            f"客户端 {label} 违反 {user.client_policy_mode} 规则，但阻断失败：{detail}",
-            level="error",
+            "client_blocked" if done else "client_block_failed",
+            f"客户端 {label} 违反 {user.client_policy_mode} 规则，{summary}",
+            level="warning" if done else "error",
             server_name=server.name,
             username=user.username,
-            commit=False,
         )
-        await _safe_notify(
-            "客户端阻断失败",
-            f"{server.name} / {user.username} 使用 {label} 播放，阻断未生效：{detail}",
-            category="general",
-        )
-        return f"阻断失败：{detail}"
-
-    summary = "，".join(done)
-    if failed:
-        summary += f"（{'；'.join(failed)}）"
-    await log_action(
-        db,
-        "client_blocked",
-        f"客户端 {label} 违反 {user.client_policy_mode} 规则，{summary}",
-        level="warning",
-        server_name=server.name,
-        username=user.username,
-        commit=False,
-    )
     await _safe_notify(
-        "客户端被阻断",
-        f"{server.name} / {user.username} 使用 {label} 播放，{summary}。",
+        "客户端被阻断" if done else "客户端阻断失败",
+        f"{server.name} / {user.username} 使用 {label} 播放，{message}",
         category="general",
     )
-    return f"已阻断：{label}（{summary}）"
+    return reason
 
 
 # --------------------------------------------------------------------------
@@ -2478,7 +2519,9 @@ async def _delete_local_user_data(db: AsyncSession, user: ManagedUser, server: S
         for key, entry in list(_playback_cache.items()):
             if (entry.server_id, entry.emby_user_id) == identity:
                 _playback_cache.pop(key, None)
-                _playback_generations.pop(key, None)
+        for key, entry in list(_pending_playback.items()):
+            if (entry.server_id, entry.emby_user_id) == identity:
+                del _pending_playback[key]
         scheduler.remove_live_sessions_for_user(*identity)
         for name in names - other_names:
             _claim_attempts.pop(name, None)
@@ -2901,29 +2944,77 @@ def _normalize_mp(item: dict[str, Any]) -> dict[str, Any] | None:
         "cast": cast,
     }
 
+
+async def _search_library_state(
+    client: MoviePilotClient, key: _MoviePilotKey, item: dict[str, Any]
+) -> bool | None:
+    """仅搜索提示使用短缓存；详情和提交仍以实时查询为准。"""
+    cached = _moviepilot_exists_cache.get(key)
+    if cached and time.monotonic() - cached[0] < _MOVIEPILOT_EXISTS_TTL:
+        return cached[1]
+    pending = _moviepilot_exists_pending.get(key)
+    if pending is not None:
+        return await asyncio.shield(pending)
+
+    # 首个请求在自己的 client 生命周期内完成查询。取消时唤醒其他搜索，
+    # 不共享 client，也不会让等待者的取消传递到上游请求。
+    future = asyncio.get_running_loop().create_future()
+    _moviepilot_exists_pending[key] = future
+    value = None
+    try:
+        async with asyncio.timeout(min(_MOVIEPILOT_EXISTS_TIMEOUT, _settings.http_timeout_seconds)):
+            async with _moviepilot_exists_sem:
+                value = await client.exists(
+                    mtype=_mp_type(item["media_type"]), media_source=item["media_source"],
+                    media_id=item["media_id"], title=item["title"], year=item.get("year"),
+                )
+        if value is not None:
+            _moviepilot_exists_cache.pop(key, None)
+            if len(_moviepilot_exists_cache) >= _MOVIEPILOT_EXISTS_LIMIT:
+                _moviepilot_exists_cache.pop(next(iter(_moviepilot_exists_cache)))
+            _moviepilot_exists_cache[key] = (time.monotonic(), value)
+        return value
+    except (MoviePilotError, TimeoutError):
+        return None
+    finally:
+        _moviepilot_exists_pending.pop(key, None)
+        future.set_result(value)
+
+
 async def search_moviepilot(query: str, media_type: str | None = None) -> list[dict[str, Any]]:
+    runtime = settings_store.current()
+    # 配置切换时隔离旧请求和缓存，不在缓存键中保留明文凭据。
+    scope = hashlib.sha256(json.dumps((
+        runtime.moviepilot_url, runtime.moviepilot_username, runtime.moviepilot_password
+    )).encode()).digest()
     try:
         async with MoviePilotClient() as client:
-            rows = await client.search_media(query, media_type=_mp_type(media_type) if media_type in MEDIA_TYPES else None)
-    except MoviePilotError as exc: raise RegistrationError(str(exc)) from exc
-    normalized = [x for x in (_normalize_mp(r) for r in rows) if x]
-    normalized = [x for x in normalized if media_type not in MEDIA_TYPES or x["media_type"] == media_type]
-    async def check(item: dict[str, Any]) -> None:
-        key = (item["media_source"], item["media_id"], item["media_type"])
-        cached = _moviepilot_exists_cache.get(key)
-        if cached and time.monotonic() - cached[0] < 60:
-            item["library_state"] = "in_library" if cached[1] is True else "not_in_library" if cached[1] is False else "unknown"
-            return
-        try:
-            async with _moviepilot_exists_sem:
-                async with MoviePilotClient() as c:
-                    value = await c.exists(mtype=_mp_type(item["media_type"]), media_source=item["media_source"], media_id=item["media_id"], title=item["title"], year=item.get("year"))
-            _moviepilot_exists_cache[key] = (time.monotonic(), value)
-            item["library_state"] = "in_library" if value is True else "not_in_library" if value is False else "unknown"
-        except MoviePilotError:
-            item["library_state"] = "unknown"
-    await asyncio.gather(*(check(item) for item in normalized))
-    return normalized
+            rows = await client.search_media(
+                query, media_type=_mp_type(media_type) if media_type in MEDIA_TYPES else None
+            )
+            normalized = []
+            groups: dict[_MoviePilotKey, list[dict[str, Any]]] = {}
+            for row in rows:
+                item = _normalize_mp(row)
+                if not item or (media_type in MEDIA_TYPES and item["media_type"] != media_type):
+                    continue
+                normalized.append(item)
+                key = (scope, item["media_source"], item["media_id"], item["media_type"])
+                groups.setdefault(key, []).append(item)
+
+            # 保留上游顺序和重复行，只合并查库请求。退出上下文前收齐所有结果。
+            values = await asyncio.gather(*(
+                _search_library_state(client, key, items[0]) for key, items in groups.items()
+            ), return_exceptions=True)
+            for items, value in zip(groups.values(), values):
+                if isinstance(value, BaseException):
+                    raise value
+                for item in items:
+                    item["library_state"] = "in_library" if value is True else "not_in_library" if value is False else "unknown"
+            return normalized
+    except MoviePilotError as exc:
+        raise RegistrationError(str(exc)) from exc
+
 
 async def moviepilot_details(media_source: str, media_id: str, media_type: str | None = None) -> dict[str, Any]:
     try:

@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
-  AlertCircle, ArrowLeft, Bell, Building2, CalendarClock, CheckCircle2, ChevronDown, Clock3,
+  AlertCircle, ArrowLeft, Bell, Building2, CalendarClock, CheckCircle2, Clock3,
   ChevronLeft, ChevronRight, Film, ImagePlus, LayoutDashboard, LoaderCircle, LogOut, MessageCircle, MoreHorizontal, RefreshCw,
   Save, Search, Server, Settings, ShieldCheck, Star, Trash2, Users, Upload, Webhook, WifiOff, X,
 } from 'lucide-vue-next';
@@ -26,7 +26,16 @@ type ImageDimensions = { width: number; height: number };
 type SettingsTab = 'general' | 'notifications';
 type NotificationCategory = 'registration' | 'expiry' | 'media_request' | 'activation' | 'general';
 type NotificationChannel = 'webhook' | 'telegram' | 'wecom';
-type NotificationState = { busy: string; notice: string; error: string };
+type Connection = 'moviepilot' | 'tmdb';
+type SettingsGroup = { label: string; fields: string[]; connection?: Connection };
+const settingsGroups: SettingsGroup[] = [
+  { label: 'MoviePilot · 求片订阅', connection: 'moviepilot', fields: ['moviepilot_url', 'moviepilot_username', 'moviepilot_password'] },
+  { label: 'TMDB · 影视资料', connection: 'tmdb', fields: ['tmdb_api_key', 'tmdb_proxy_url', 'tmdb_retention_days'] },
+  { label: '注册与账号安全', fields: ['registration_enabled', 'claim_enabled', 'allow_emby_self_password', 'portal_password_min_length'] },
+  { label: '激活与到期管理', fields: ['activation_grace_hours', 'expiry_check_minutes', 'expiry_remind_days', 'purge_after_expiry_days'] },
+  { label: '播放与日志', fields: ['poll_interval_seconds', 'history_retention_days', 'log_level'] },
+];
+const sessionExpired = '管理端登录已失效，请重新登录。';
 type WatchCalendarDay = { iso: string; label: string; inMonth: boolean; disabled: boolean };
 
 const notificationCategories: Array<{ key: NotificationCategory; label: string; description: string }> = [
@@ -46,7 +55,7 @@ const notificationChannels: Array<{ key: NotificationChannel; label: string; des
 ];
 const sharedNotificationFields = ['notify_proxy_url'];
 const notificationFieldNames = new Set([...notificationChannels.flatMap((channel) => channel.fields), ...sharedNotificationFields]);
-const makeNotificationState = (): NotificationState => ({ busy: '', notice: '', error: '' });
+const groupedFieldNames = new Set(settingsGroups.flatMap((group) => group.fields));
 
 const nav = [
   { path: '/dashboard', label: '总览', icon: LayoutDashboard, group: '开始', accent: '#60a5fa' },
@@ -108,7 +117,9 @@ const watchDateNextDisabled = computed(() => {
   const maxMonth = data.value?.watch_time.max_date?.slice(0, 7) || '';
   return !watchDatePickerMonth.value || watchDatePickerMonth.value >= maxMonth;
 });
-let dashboardRequestId = 0;
+const isDashboard = computed(() => currentPath.value === '/dashboard' || currentPath.value === '/');
+let pageRequest: AbortController | null = null;
+let disposed = false;
 const pageData = ref<Record<string, any> | null>(null);
 const settings = ref<SettingRow[]>([]);
 const registrationServers = ref<Array<Record<string, any>>>([]);
@@ -119,20 +130,7 @@ const online = ref(typeof navigator === 'undefined' ? true : navigator.onLine);
 const refreshing = ref(false);
 const csrfToken = ref('');
 const settingsTab = ref<SettingsTab>('general');
-const expandedNotifications = ref<Record<NotificationCategory, boolean>>({
-  registration: true,
-  expiry: false,
-  media_request: false,
-  activation: false,
-  general: false,
-});
-const notificationState = ref<Record<NotificationCategory, NotificationState>>({
-  registration: makeNotificationState(),
-  expiry: makeNotificationState(),
-  media_request: makeNotificationState(),
-  activation: makeNotificationState(),
-  general: makeNotificationState(),
-});
+const connectionResult = ref<Partial<Record<Connection, { error?: string; notice?: string }>>>({});
 const notificationDialogChannel = ref<NotificationChannel | null>(null);
 const notificationDialogNotice = ref('');
 const notificationDialogError = ref('');
@@ -180,7 +178,9 @@ const requestDetailError = ref('');
 const cooldownUntil = ref(0);
 const cooldownRemaining = ref(0);
 let cooldownTimer: ReturnType<typeof setTimeout> | null = null;
-let pollTimer: ReturnType<typeof setInterval> | null = null;
+let pollTimer: ReturnType<typeof setTimeout> | null = null;
+const refreshDisabled = computed(() => loading.value || refreshing.value || cooldownRemaining.value > 0 || !online.value
+  || Boolean(busy.value || settingsBusy.value || activationImageBusy.value || notificationDialogChannel.value || userDialogBusy.value));
 
 const pageTitle = computed(() => nav.find((item) => item.path === currentPath.value)?.label || '总览');
 const filteredNavGroups = computed(() => {
@@ -215,17 +215,16 @@ const wecomMenuItems = computed(() => {
     return { name: String(item.name || '未命名'), children: children.map((child) => String(child.name || '未命名')) };
   });
 });
-const generalSettings = computed(() => settings.value.filter((row) => !row.name.includes('.') && !notificationFieldNames.has(row.name)));
+const generalSettings = computed(() => {
+  const groups = settingsGroups.map((group) => ({ ...group, rows: rowsFor(group.fields) }));
+  const extra = settings.value.filter((row) => !row.name.includes('.') && !notificationFieldNames.has(row.name) && !groupedFieldNames.has(row.name));
+  if (extra.length) groups.push({ label: '其他设置', fields: [], rows: extra });
+  return groups.filter((group) => group.rows.length);
+});
 const registrationEnabled = computed(() => Boolean(settings.value.find((row) => row.name === 'registration_enabled')?.value));
 
 function rowsFor(names: string[]): SettingRow[] {
   return names.map((name) => settings.value.find((row) => row.name === name)).filter((row): row is SettingRow => Boolean(row));
-}
-function categoryToggleRows(category: NotificationCategory): SettingRow[] {
-  return rowsFor(notificationChannels.map((channel) => `${category}.${channel.key}`));
-}
-function notificationCategoryEnabled(category: NotificationCategory): boolean {
-  return categoryToggleRows(category).some((row) => Boolean(row.value));
 }
 function channelEnabled(channel: NotificationChannel): boolean {
   return channelConfigured(channel) && notificationCategories.some((category) => {
@@ -262,14 +261,10 @@ function closeNotificationDialog(): void {
 function setNotificationToggle(row: SettingRow, channel: NotificationChannel): void {
   if (row.value && !channelConfigured(channel)) {
     row.value = false;
-    notificationDialogError.value = `${channelLabel(channel)}尚未配置完整，请先完成渠道配置。`;
+    const message = `${channelLabel(channel)}尚未配置完整，请先保存渠道配置。`;
+    if (notificationDialogChannel.value) notificationDialogError.value = message;
+    else settingsError.value = message;
   }
-}
-function categoryState(category: NotificationCategory): NotificationState {
-  return notificationState.value[category];
-}
-function toggleNotification(category: NotificationCategory): void {
-  expandedNotifications.value[category] = !expandedNotifications.value[category];
 }
 function showsSharedChannelConfig(category: NotificationCategory): boolean {
   // Connection credentials are global to a channel, while switches belong to
@@ -439,7 +434,7 @@ async function openRequestDetails(group: RequestGroup): Promise<void> {
     requestDetail.value = response.data;
   } catch (reason) {
     if (reason instanceof ApiError && reason.status === 401) {
-      requestDetailError.value = '登录已失效，请重新登录。';
+      requestDetailError.value = sessionExpired;
     } else if (reason instanceof ApiError && reason.status === 400) {
       requestDetailError.value = '作品详情请求无效。';
     } else if (!online.value) {
@@ -477,15 +472,10 @@ function requestSeasonLabel(value: unknown): string {
   const seasons = value.map((item) => Number(item)).filter((item) => Number.isInteger(item) && item >= 0);
   return [...new Set(seasons)].sort((a, b) => a - b).map((item) => `第 ${item} 季`).join('、');
 }
-function notificationFeedback(category: NotificationCategory, notice: string, errorMessage = ''): void {
-  const state = notificationState.value[category];
-  state.notice = notice;
-  state.error = errorMessage;
-}
-
 function readCooldown(): number { try { return Number(localStorage.getItem('apex-refresh-admin') || 0); } catch { return 0; } }
 function writeCooldown(value: number): void { try { localStorage.setItem('apex-refresh-admin', String(value)); } catch { /* optional storage */ } }
 function renderCooldown(): void {
+  if (disposed) return;
   cooldownUntil.value = Math.max(cooldownUntil.value, readCooldown());
   cooldownRemaining.value = Math.max(0, cooldownUntil.value - Date.now());
   if (cooldownTimer) clearTimeout(cooldownTimer);
@@ -495,32 +485,51 @@ function fail(reason: unknown, fallback: string): void {
   if (reason instanceof ApiError && reason.status === 401) { window.location.assign('/login'); return; }
   error.value = reason instanceof Error ? reason.message : fallback;
 }
-async function loadCsrf(): Promise<void> { csrfToken.value = (await getApi<{ csrf_token: string }>('/auth/csrf')).data?.csrf_token || ''; }
+function stopPolling(): void {
+  if (pollTimer) clearTimeout(pollTimer);
+  pollTimer = null;
+}
+function canPoll(): boolean {
+  return isDashboard.value && online.value && !document.hidden && !disposed;
+}
+function beginPageRequest(): AbortController {
+  pageRequest?.abort();
+  pageRequest = new AbortController();
+  return pageRequest;
+}
 async function loadDashboard(silent = false): Promise<void> {
-  const requestId = ++dashboardRequestId;
+  stopPolling();
+  if (!canPoll()) {
+    loading.value = watchTimeLoading.value = false;
+    return;
+  }
+  const request = beginPageRequest();
   if (!silent) loading.value = true;
-  error.value = '';
   try {
     const query = watchDate.value ? `?date=${encodeURIComponent(watchDate.value)}` : '';
-    const response = await getApi<DashboardData>(`/dashboard${query}`);
-    if (requestId !== dashboardRequestId) return;
-    data.value = response.data; pageData.value = null;
-    watchTimeError.value = '';
-    if (data.value) { if (pollTimer) clearInterval(pollTimer); pollTimer = setInterval(() => { if (currentPath.value === '/dashboard' || currentPath.value === '/') void loadDashboardSilently(); }, Math.max(5, data.value.poll_interval) * 1000); }
+    const response = await getApi<DashboardData>(`/dashboard${query}`, request.signal);
+    if (request.signal.aborted) return;
+    if (!response.data) throw new Error('总览数据为空，请重试。');
+    data.value = response.data;
+    error.value = watchTimeError.value = '';
   } catch (reason) {
-    if (requestId !== dashboardRequestId) return;
-    if (watchTimeLoading.value) watchTimeError.value = safeOperationError(reason, '观看时长加载');
-    else fail(reason, '总览加载失败，请稍后重试。');
+    if (request.signal.aborted) return;
+    if (watchTimeLoading.value && !(reason instanceof ApiError && reason.status === 401)) {
+      watchTimeError.value = safeOperationError(reason, '观看时长加载');
+      watchDate.value = data.value?.watch_time.date || '';
+    } else fail(reason, '总览加载失败，请稍后重试。');
   } finally {
-    if (requestId === dashboardRequestId) { loading.value = false; watchTimeLoading.value = false; }
+    if (pageRequest === request) {
+      pageRequest = null;
+      loading.value = watchTimeLoading.value = false;
+      // Start the interval after completion, including transient failures.
+      if (canPoll()) pollTimer = setTimeout(() => void loadDashboard(true), Math.max(5, data.value?.poll_interval || 15) * 1000);
+    }
   }
 }
-async function loadDashboardSilently(): Promise<void> {
-  if (loading.value || watchTimeLoading.value || currentPath.value !== '/dashboard' && currentPath.value !== '/') return;
-  await loadDashboard(true);
-}
 function changeWatchDate(value: string): void {
-  watchDate.value = value;
+  if (!online.value || (watchTimeLoading.value && watchDate.value === value)) return;
+  watchDate.value = value === data.value?.watch_time.max_date ? '' : value;
   watchTimeLoading.value = true;
   watchTimeError.value = '';
   void loadDashboard(true);
@@ -540,13 +549,15 @@ function shiftWatchDateMonth(offset: number): void {
   watchDatePickerMonth.value = next.toISOString().slice(0, 7);
 }
 function selectWatchDate(day: WatchCalendarDay): void {
-  if (day.disabled) return;
-  changeWatchDate(day.iso);
+  if (day.disabled || !online.value) return;
+  closeWatchDatePicker();
+  if (watchTimeLoading.value || data.value?.watch_time.date !== day.iso || watchTimeError.value) changeWatchDate(day.iso);
 }
 function returnToToday(): void {
   const today = data.value?.watch_time.max_date || '';
   if (!today) return;
   watchDatePickerMonth.value = today.slice(0, 7);
+  closeWatchDatePicker();
   if (data.value?.watch_time.date !== today) changeWatchDate(today);
 }
 function playbackDuration(value: number | undefined): string {
@@ -557,24 +568,33 @@ function playbackDuration(value: number | undefined): string {
 }
 async function loadResource(silent = false): Promise<void> {
   if (!silent) loading.value = true;
-  error.value = ''; if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  const request = beginPageRequest();
+  error.value = '';
   try {
     let query = '';
     if (currentPath.value === '/requests') query = `?state=${encodeURIComponent(requestState.value)}`;
     if (currentPath.value === '/logs') query = `?level=${encodeURIComponent(logLevel.value)}&page=${logPage.value}`;
-    const response = await getApi<Record<string, any>>(`${currentPath.value}${query}`);
+    const response = await getApi<Record<string, any>>(`${currentPath.value}${query}`, request.signal);
+    if (request.signal.aborted) return;
     pageData.value = response.data; data.value = null;
     if (currentPath.value === '/settings') {
+      connectionResult.value = {};
+      settingsNotice.value = settingsError.value = '';
       settings.value = response.data?.fields || [];
       registrationServers.value = response.data?.registration_servers || [];
       registrationServerId.value = response.data?.registration_server_id ?? null;
       void loadActivationImage();
     }
   } catch (reason) {
+    if (request.signal.aborted) return;
     const fallback = currentPath.value === '/history' ? '播放历史加载失败，请稍后重试。' : '页面加载失败，请稍后重试。';
     fail(reason, fallback);
+  } finally {
+    if (pageRequest === request) {
+      pageRequest = null;
+      loading.value = false;
+    }
   }
-  finally { if (!silent) loading.value = false; }
 }
 function activationImageUrl(path: string, version: unknown = Date.now()): string {
   return path ? `${path}${path.includes('?') ? '&' : '?'}v=${encodeURIComponent(String(version || Date.now()))}` : '';
@@ -666,26 +686,58 @@ async function changeLogPage(delta: number): Promise<void> {
 }
 async function load(): Promise<void> {
   if (!online.value) { error.value = '当前离线，无法加载管理数据。'; loading.value = false; return; }
-  await loadCsrf().catch(() => undefined);
-  if (currentPath.value === '/dashboard' || currentPath.value === '/') await loadDashboard(); else await loadResource();
+  loading.value = true;
+  error.value = '';
+  if (!csrfToken.value) {
+    try {
+      const response = await getApi<{ csrf_token: string }>('/auth/csrf');
+      csrfToken.value = response.data?.csrf_token || '';
+      if (!csrfToken.value) throw new Error('未能建立安全会话，请重试。');
+    } catch (reason) {
+      fail(reason, '未能建立安全会话，请重试。');
+      loading.value = false;
+      return;
+    }
+  }
+  if (disposed) return;
+  if (isDashboard.value) await loadDashboard(); else await loadResource();
 }
 async function refresh(): Promise<void> {
-  if (refreshing.value || cooldownUntil.value > Date.now() || !online.value) return;
-  refreshing.value = true; areaNotice.value = ''; areaError.value = ''; cooldownUntil.value = Date.now() + 10000; writeCooldown(cooldownUntil.value); renderCooldown();
-  await (currentPath.value === '/dashboard' || currentPath.value === '/' ? loadDashboard(true) : loadResource(true)); refreshing.value = false; renderCooldown();
+  if (refreshDisabled.value) return;
+  if (currentPath.value === '/settings' && pageData.value && !window.confirm('刷新将丢弃未保存的设置，确认继续？')) return;
+  refreshing.value = true;
+  areaNotice.value = areaError.value = '';
+  try {
+    if (!csrfToken.value) await load();
+    else if (isDashboard.value) await loadDashboard(true);
+    else await loadResource(true);
+    if (!error.value) {
+      cooldownUntil.value = Date.now() + 10000;
+      writeCooldown(cooldownUntil.value);
+    }
+  } finally {
+    refreshing.value = false;
+    renderCooldown();
+  }
 }
 async function run(action: string, fn: () => Promise<void>): Promise<boolean> {
   if (busy.value || !online.value) return false;
   busy.value = action; error.value = ''; areaError.value = ''; areaNotice.value = '';
   try { await fn(); areaNotice.value = '操作已完成。'; return true; } catch (reason) { areaError.value = reason instanceof Error ? reason.message : '操作失败，请稍后重试。'; if (reason instanceof ApiError && reason.status === 401) fail(reason, '操作失败，请稍后重试。'); return false; } finally { busy.value = ''; }
 }
-async function stopSession(session: Record<string, any>): Promise<void> { await run('stop', async () => { await postApi(`/sessions/${session.server_id}/${encodeURIComponent(String(session.session_id || ''))}/stop`, {}, csrfToken.value); await loadDashboardSilently(); }); }
+async function stopSession(session: Record<string, any>): Promise<void> {
+  if (!window.confirm(`确认停止 ${session.username || '该用户'} 正在播放的《${session.item_name || session.title || '未知内容'}》？`)) return;
+  await run('stop', async () => {
+    await postApi(`/sessions/${session.server_id}/${encodeURIComponent(String(session.session_id || ''))}/stop`, {}, csrfToken.value);
+    await loadDashboard(true);
+  });
+}
 async function toggleServer(server: Record<string, any>): Promise<void> { await run(`server-${server.id}`, async () => { await patchApi(`/servers/${server.id}`, { enabled: !server.enabled }, csrfToken.value); await loadResource(true); }); }
 async function syncServer(server: Record<string, any>): Promise<void> { await run(`sync-${server.id}`, async () => { await postApi(`/servers/${server.id}/sync`, {}, csrfToken.value); await loadResource(true); }); }
-async function deleteServer(server: Record<string, any>): Promise<void> { if (!window.confirm(`确认删除服务器“${server.name}”？`)) return; await run(`delete-server-${server.id}`, async () => { await deleteApi(`/servers/${server.id}`, csrfToken.value); await loadResource(true); }); }
+async function deleteServer(server: Record<string, any>): Promise<void> { if (!window.confirm(`确认删除服务器“${server.name}”？这不会删除 Emby 端的数据，管理端删除操作不可撤销。`)) return; await run(`delete-server-${server.id}`, async () => { await deleteApi(`/servers/${server.id}`, csrfToken.value); await loadResource(true); }); }
 async function addServer(): Promise<void> { await run('add-server', async () => { await postApi('/servers', serverForm.value, csrfToken.value); serverForm.value = { name: '', base_url: '', api_key: '', verify_ssl: false }; await loadResource(true); }); }
 async function updateUser(user: Record<string, any>, patch: Record<string, unknown>): Promise<void> { await run(`user-${user.id}`, async () => { await patchApi(`/users/${user.id}`, patch, csrfToken.value); await loadResource(true); }); }
-async function deleteUser(user: Record<string, any>): Promise<void> { if (!window.confirm(`确认删除用户“${user.username}”？`)) return; await run(`delete-user-${user.id}`, async () => { await deleteApi(`/users/${user.id}`, csrfToken.value); await loadResource(true); }); }
+async function deleteUser(user: Record<string, any>): Promise<void> { if (!window.confirm(`确认永久删除用户“${user.username}”？此操作不可撤销。`)) return; await run(`delete-user-${user.id}`, async () => { await deleteApi(`/users/${user.id}`, csrfToken.value); await loadResource(true); }); }
 async function addUser(): Promise<void> { await run('add-user', async () => { await postApi('/users', { ...userForm.value, server_id: Number(userForm.value.server_id) }, csrfToken.value); userForm.value = { server_id: '', username: '', password: '', ordinary_registration: true, allow_playback: true }; await loadResource(true); }); }
 function groupKey(group: RequestGroup): string { return `${group.server_id}:${group.media_type}:${group.tmdb_id}`; }
 async function confirmRequest(group: RequestGroup): Promise<void> {
@@ -699,6 +751,7 @@ async function confirmRequest(group: RequestGroup): Promise<void> {
   }
 }
 async function rejectRequest(group: RequestGroup): Promise<void> {
+  if (!window.confirm(`确认忽略《${group.title}》在此服务器上的所有待处理求片？这可能同时取消对应的 MoviePilot 订阅。`)) return;
   const succeeded = await run(`reject-${groupKey(group)}`, async () => {
     await postApi(`/requests/${group.server_id}/${group.media_type}/${group.tmdb_id}/reject`, { reason: rejectReasons.value[groupKey(group)] || '' }, csrfToken.value);
     await loadResource(true);
@@ -709,53 +762,68 @@ async function rejectRequest(group: RequestGroup): Promise<void> {
   }
 }
 async function generateCodes(): Promise<void> { await run('generate-codes', async () => { await postApi('/codes', codeForm.value, csrfToken.value); await loadResource(true); }); }
-async function deleteCode(code: Record<string, any>): Promise<void> { await run(`delete-code-${code.id}`, async () => { await deleteApi(`/codes/${code.id}`, csrfToken.value); await loadResource(true); }); }
-async function saveSettings(): Promise<boolean> {
-  if (busy.value || !online.value) {
-    if (!online.value) {
-      if (settingsTab.value === 'notifications') notificationCategories.forEach((category) => notificationFeedback(category.key, '', '当前离线，设置保存已禁用。'));
-      else settingsError.value = '当前离线，设置保存已禁用。';
-    }
-    return false;
-  }
-  busy.value = 'save-settings'; settingsNotice.value = ''; settingsError.value = '';
-  notificationCategories.forEach((category) => notificationFeedback(category.key, '', ''));
-  const values: Record<string, unknown> = {};
-  for (const row of settings.value) if ((!row.sensitive && row.kind !== 'secret') || row.value) values[row.name] = row.value;
-  try {
-    if (registrationEnabled.value) values.registration_server_id = registrationServerId.value ?? '';
-    await patchApi('/settings', values, csrfToken.value);
+async function deleteCode(code: Record<string, any>): Promise<void> {
+  if (code.used || !window.confirm(`确认删除尾号为 ${String(code.code).slice(-4)} 的兑换码？删除后将无法使用。`)) return;
+  await run(`delete-code-${code.id}`, async () => {
+    await deleteApi(`/codes/${code.id}`, csrfToken.value);
     await loadResource(true);
-    if (settingsTab.value === 'notifications') notificationCategories.forEach((category) => notificationFeedback(category.key, '通知设置已保存。'));
-    else settingsNotice.value = '设置已保存。';
-    return true;
+  });
+}
+async function patchSettings(values: Record<string, unknown>): Promise<void> {
+  const response = await patchApi<{ fields: SettingRow[]; registration_server_id: number | null; registration_servers: Record<string, any>[] }>('/settings', values, csrfToken.value);
+  // Only replace submitted fields. Other tabs and channels can still contain drafts.
+  const saved = response.data;
+  if (!saved) throw new Error('缺少保存结果');
+  const fields = new Map(saved.fields.map((row) => [row.name, row]));
+  settings.value = settings.value.map((row) => row.name in values ? fields.get(row.name) ?? row : row);
+  if ('registration_server_id' in values) registrationServerId.value = saved.registration_server_id;
+  registrationServers.value = saved.registration_servers;
+}
+async function saveSettings(): Promise<void> {
+  if (busy.value || settingsBusy.value || !online.value || loading.value || refreshing.value) return;
+  const channel = notificationDialogChannel.value;
+  const general = settingsTab.value === 'general';
+  const rows = channel
+    ? [...channelFields(channel), ...rowsFor(sharedNotificationFields), ...rowsFor(notificationCategories.map((category) => `${category.key}.${channel}`))]
+    : settings.value.filter((row) => general === (!row.name.includes('.') && !notificationFieldNames.has(row.name)));
+  const values: Record<string, unknown> = {};
+  for (const row of rows) {
+    if ((!row.sensitive && row.kind !== 'secret') || row.value) values[row.name] = row.value;
+  }
+  if (general && registrationEnabled.value) values.registration_server_id = registrationServerId.value ?? '';
+  busy.value = 'save-settings';
+  settingsNotice.value = settingsError.value = '';
+  try {
+    await patchSettings(values);
+    if (channel) notificationDialogNotice.value = `${channelLabel(channel)}配置已保存。`;
+    else settingsNotice.value = general ? '设置已保存。' : '通知设置已保存。';
   } catch (reason) {
-    const message = safeOperationError(reason, '设置保存');
-    if (settingsTab.value === 'notifications') notificationCategories.forEach((category) => notificationFeedback(category.key, '', message));
+    const message = safeOperationError(reason, '设置保存', true);
+    if (channel) notificationDialogError.value = message;
     else settingsError.value = message;
-    return false;
   } finally { busy.value = ''; }
 }
 function settingValue(name: string): unknown { return settings.value.find((row) => row.name === name)?.value ?? ''; }
-function safeOperationError(reason: unknown, action: string): string {
+function safeOperationError(reason: unknown, action: string, showValidation = false): string {
   if (!online.value) return '当前离线，操作已禁用。';
-  if (reason instanceof ApiError && reason.status === 401) return '登录已失效，请重新登录。';
-  if (reason instanceof ApiError && reason.status === 400) {
-    return /csrf|安全/i.test(reason.message) ? 'CSRF 校验失败，请刷新页面后重试。' : '配置不完整或请求无效。';
+  if (reason instanceof ApiError) {
+    if (reason.status === 401) return sessionExpired;
+    if (reason.status === 0) return reason.message;
+    if (reason.status === 400) {
+      if (/^csrf/i.test(reason.message)) return 'CSRF 校验失败，请刷新页面后重试。';
+      // MoviePilot authentication errors are local, sanitized HTTP 400 messages, not admin 401s.
+      if (showValidation && reason.message.trim()) return reason.message;
+      return '配置不完整或请求无效。';
+    }
+    if (reason.status >= 500) return `${action}服务暂不可用，请稍后重试。`;
   }
-  if (reason instanceof ApiError && reason.status >= 500) return `${action}服务暂不可用，请稍后重试。`;
   return `${action}失败，请稍后重试。`;
 }
-async function testSetting(kind: 'tmdb' | 'moviepilot' | 'wecom' | 'webhook' | 'telegram', category?: NotificationCategory): Promise<boolean> {
-  const localState = category ? notificationState.value[category] : null;
-  if ((localState?.busy || settingsBusy.value)) return false;
-  if (!online.value) {
-    if (localState) localState.error = '当前离线，连接测试已禁用。';
-    else settingsError.value = '当前离线，连接测试已禁用。';
-    return false;
-  }
-  if (localState) { localState.busy = kind; localState.notice = ''; localState.error = ''; }
-  else { settingsBusy.value = kind; settingsNotice.value = ''; settingsError.value = ''; }
+async function testSetting(kind: Connection | NotificationChannel): Promise<void> {
+  if (settingsBusy.value || busy.value || refreshing.value || !online.value) return;
+  const connection = kind === 'tmdb' || kind === 'moviepilot' ? kind : null;
+  settingsBusy.value = kind;
+  if (connection) delete connectionResult.value[connection];
   const payload: Record<string, unknown> = {};
   if (kind === 'tmdb') { payload.tmdb_api_key = settingValue('tmdb_api_key'); payload.tmdb_proxy_url = settingValue('tmdb_proxy_url'); }
   if (kind === 'moviepilot') { payload.moviepilot_url = settingValue('moviepilot_url'); payload.moviepilot_username = settingValue('moviepilot_username'); payload.moviepilot_password = settingValue('moviepilot_password'); }
@@ -763,42 +831,41 @@ async function testSetting(kind: 'tmdb' | 'moviepilot' | 'wecom' | 'webhook' | '
   if (kind === 'webhook') { for (const name of ['notify_webhook_url', 'notify_proxy_url', 'notify_webhook_use_proxy']) payload[name] = settingValue(name); }
   if (kind === 'telegram') { for (const name of ['telegram_bot_token', 'telegram_chat_id', 'notify_proxy_url', 'notify_telegram_use_proxy']) payload[name] = settingValue(name); }
   try {
-    const response = await postApi<{ message: string }>(`/settings/${kind === 'tmdb' ? 'tmdb' : kind}/test`, payload, csrfToken.value);
-    if (localState) localState.notice = response.data?.message || '连接测试成功。';
-    else settingsNotice.value = response.data?.message || '连接测试成功。';
-    return true;
+    const response = await postApi<{ message: string }>(`/settings/${kind}/test`, payload, csrfToken.value);
+    const notice = response.data?.message || '连接测试成功。';
+    if (connection) connectionResult.value[connection] = { notice };
+    else notificationDialogNotice.value = notice;
   } catch (reason) {
-    const message = safeOperationError(reason, kind === 'tmdb' ? 'TMDB 连接测试' : `${kind} 连接测试`);
-    if (localState) localState.error = message;
-    else settingsError.value = message;
-    return false;
+    const error = safeOperationError(reason, '连接测试', Boolean(connection));
+    if (connection) connectionResult.value[connection] = { error };
+    else notificationDialogError.value = error;
   } finally {
-    if (localState) localState.busy = ''; else settingsBusy.value = '';
+    settingsBusy.value = '';
+    if (connection && currentPath.value === '/settings') {
+      await nextTick();
+      const result = document.getElementById(`connection-result-${connection}`);
+      const dock = document.querySelector('.mobile-bottom-nav .apex-mobile-dock-card');
+      const dockTop = dock?.getBoundingClientRect().top || window.innerHeight;
+      if (result && result.getBoundingClientRect().bottom > dockTop - 12) {
+        result.scrollIntoView({ block: 'center' });
+      }
+    }
   }
 }
 async function saveNotificationChannel(): Promise<void> {
-  const channel = notificationDialogChannel.value;
-  if (!channel || notificationDialogBusy.value || !online.value) {
-    if (!online.value) notificationDialogError.value = '当前离线，设置保存已禁用。';
-    return;
-  }
-  notificationDialogBusy.value = 'save'; notificationDialogNotice.value = ''; notificationDialogError.value = '';
-  const saved = await saveSettings();
-  notificationDialogBusy.value = '';
-  if (saved) notificationDialogNotice.value = `${channelLabel(channel)}配置已保存。`;
-  else notificationDialogError.value = settingsError.value || '配置保存失败，请稍后重试。';
+  if (!notificationDialogChannel.value || notificationDialogBusy.value || !online.value) return;
+  notificationDialogBusy.value = 'save';
+  notificationDialogNotice.value = notificationDialogError.value = '';
+  try { await saveSettings(); }
+  finally { notificationDialogBusy.value = ''; }
 }
 async function testNotificationChannel(): Promise<void> {
   const channel = notificationDialogChannel.value;
-  if (!channel || notificationDialogBusy.value) return;
-  notificationDialogBusy.value = 'test'; notificationDialogNotice.value = ''; notificationDialogError.value = '';
-  try {
-    const passed = await testSetting(channel);
-    if (passed) notificationDialogNotice.value = `${channelLabel(channel)}连接测试已完成。`;
-    else notificationDialogError.value = settingsError.value || `${channelLabel(channel)}连接测试失败，请稍后重试。`;
-  } catch (reason) {
-    notificationDialogError.value = safeOperationError(reason, `${channelLabel(channel)}连接测试`);
-  } finally { notificationDialogBusy.value = ''; }
+  if (!channel || notificationDialogBusy.value || !online.value) return;
+  notificationDialogBusy.value = 'test';
+  notificationDialogNotice.value = notificationDialogError.value = '';
+  try { await testSetting(channel); }
+  finally { notificationDialogBusy.value = ''; }
 }
 async function clearNotificationChannel(): Promise<void> {
   const channel = notificationDialogChannel.value;
@@ -812,8 +879,7 @@ async function clearNotificationChannel(): Promise<void> {
   for (const field of channelFields(channel)) values[field.name] = field.kind === 'bool' ? false : '';
   for (const category of notificationCategories) values[`${category.key}.${channel}`] = false;
   try {
-    await patchApi('/settings', values, csrfToken.value);
-    await loadResource(true);
+    await patchSettings(values);
     notificationDialogNotice.value = `${channelLabel(channel)}配置已清空，相关通知已关闭。`;
   } catch (reason) { notificationDialogError.value = safeOperationError(reason, `${channelLabel(channel)}配置清空`); }
   finally { notificationDialogBusy.value = ''; }
@@ -837,6 +903,7 @@ async function syncWecomMenu(): Promise<void> {
   if (menuBusy.value) return;
   if (!online.value) { menuError.value = '当前离线，菜单同步已禁用。'; return; }
   if (!wecomConfigured.value) { menuNotice.value = ''; menuError.value = '企业微信尚未配置完整，请先填写企业 ID、AgentID 和应用密钥。'; return; }
+  if (!window.confirm('同步将覆盖企业微信当前应用菜单，确认继续？')) return;
   menuBusy.value = 'sync'; menuNotice.value = ''; menuError.value = '';
   try {
     await postApi<{ message?: string }>('/settings/wecom/menu/sync', {}, csrfToken.value);
@@ -858,7 +925,20 @@ async function deleteWecomMenu(): Promise<void> {
   finally { menuBusy.value = ''; }
 }
 async function logout(): Promise<void> { await run('logout', async () => { await postApi('/auth/logout', {}, csrfToken.value); window.location.assign('/login'); }); }
-function updateOnline(): void { online.value = navigator.onLine; if (online.value && !data.value && !pageData.value) void load(); }
+function updateAvailability(): void {
+  online.value = navigator.onLine;
+  if (document.hidden || !online.value) {
+    stopPolling();
+    if (isDashboard.value) pageRequest?.abort();
+    return;
+  }
+  renderCooldown();
+  if (pageRequest && !pageRequest.signal.aborted) return;
+  if (!csrfToken.value) {
+    if (!loading.value) void load();
+  } else if (isDashboard.value) void loadDashboard(Boolean(data.value));
+  else if (!pageData.value) void loadResource();
+}
 function goBack(): void {
   navigateBack('admin');
 }
@@ -872,9 +952,27 @@ function toggleMoreSearch(): void {
   moreSearchOpen.value = !moreSearchOpen.value;
   if (!moreSearchOpen.value) moreSearchQuery.value = '';
 }
-function cleanup(): void { if (pollTimer) clearInterval(pollTimer); if (cooldownTimer) clearTimeout(cooldownTimer); document.body.classList.remove('more-open'); window.removeEventListener('online', updateOnline); window.removeEventListener('offline', updateOnline); }
+function cleanup(): void {
+  disposed = true;
+  stopPolling();
+  pageRequest?.abort();
+  releaseActivationPreview();
+  if (cooldownTimer) clearTimeout(cooldownTimer);
+  document.body.classList.remove('more-open');
+  document.removeEventListener('visibilitychange', updateAvailability);
+  window.removeEventListener('online', updateAvailability);
+  window.removeEventListener('offline', updateAvailability);
+}
+watch(settingsTab, () => { settingsError.value = settingsNotice.value = ''; });
 watch(moreOpen, (open) => { document.body.classList.toggle('more-open', open); });
-onMounted(() => { document.title = `${pageTitle.value} · Emby Apex`; cooldownUntil.value = readCooldown(); renderCooldown(); window.addEventListener('online', updateOnline); window.addEventListener('offline', updateOnline); void load(); });
+onMounted(() => {
+  document.title = `${pageTitle.value} · Emby Apex`;
+  renderCooldown();
+  document.addEventListener('visibilitychange', updateAvailability);
+  window.addEventListener('online', updateAvailability);
+  window.addEventListener('offline', updateAvailability);
+  void load();
+});
 onBeforeUnmount(cleanup);
 </script>
 
@@ -883,22 +981,22 @@ onBeforeUnmount(cleanup);
     <aside class="sidebar" aria-label="管理导航">
       <div class="brand-block"><img :src="'/static/brand-logo.png'" alt=""><div class="brand-copy"><strong>Emby Apex</strong><span>媒体服务运营台</span></div></div>
       <AppNav class="sidebar-nav" :items="nav" :active-path="currentPath" aria-label="管理导航" />
-      <div class="sidebar-foot"><button class="sm" type="button" :disabled="refreshing" @click="refresh"><RefreshCw :size="15" /><span class="nav-label">{{ cooldownLabel }}</span></button><button class="sm" type="button" :disabled="busy === 'logout'" @click="logout"><LogOut :size="15" /><span class="nav-label">退出登录</span></button></div>
+      <div class="sidebar-foot"><button class="sm" type="button" :disabled="refreshDisabled" @click="refresh"><RefreshCw :size="15" /><span class="nav-label">{{ cooldownLabel }}</span></button><button class="sm" type="button" :disabled="busy === 'logout'" @click="logout"><LogOut :size="15" /><span class="nav-label">退出登录</span></button></div>
     </aside>
     <div class="admin-main">
       <header class="mobile-topbar"><button class="back-button" type="button" aria-label="返回上一页" title="返回上一页" @click="goBack"><ArrowLeft :size="20" /></button><div class="brand-block"><img :src="'/static/logoicon.png'" alt=""><div class="brand-copy"><strong>Emby Apex</strong><span>运营台</span></div></div><button class="mobile-menu" type="button" aria-haspopup="dialog" :aria-expanded="moreOpen" aria-controls="mobile-more-dialog" aria-label="打开更多菜单" @click="toggleMore"><MoreHorizontal :size="20" /></button></header>
       <main class="page-container">
         <template v-if="currentPath !== '/settings'">
-        <div class="page-head"><div class="row"><button class="back-button hide-sm" type="button" aria-label="返回上一页" title="返回上一页" @click="goBack"><ArrowLeft :size="19" /></button><div><h1>{{ pageTitle }}</h1><p class="small muted admin-brand-subtitle">Emby Apex 管理端</p></div></div><button class="secondary" type="button" :disabled="refreshing || cooldownRemaining > 0 || !online" @click="refresh"><LoaderCircle v-if="refreshing" class="spin" :size="16" /><RefreshCw v-else :size="16" />{{ refreshing ? '刷新中' : cooldownLabel }}</button></div>
-        <div v-if="error && currentPath !== '/history' && currentPath !== '/settings'" class="msg error" role="alert"><AlertCircle :size="18" /><span>{{ error }}</span><a v-if="error.includes('登录')" href="/login" class="button-link">重新登录</a></div>
+        <div class="page-head"><div class="row"><button class="back-button hide-sm" type="button" aria-label="返回上一页" title="返回上一页" @click="goBack"><ArrowLeft :size="19" /></button><div><h1>{{ pageTitle }}</h1><p class="small muted admin-brand-subtitle">Emby Apex 管理端</p></div></div><button class="secondary" type="button" :disabled="refreshDisabled" @click="refresh"><LoaderCircle v-if="refreshing" class="spin" :size="16" /><RefreshCw v-else :size="16" />{{ refreshing ? '刷新中' : cooldownLabel }}</button></div>
+        <div v-if="error && currentPath !== '/history' && currentPath !== '/settings'" class="msg error" role="alert"><AlertCircle :size="18" /><span>{{ error }}</span></div>
         <div v-if="!online" class="msg notice" role="status"><WifiOff :size="18" />当前离线，管理数据刷新已禁用。</div>
         <div v-if="(areaNotice || areaError) && currentPath !== '/settings'" :class="['msg', areaError ? 'error' : 'notice']" role="status"><AlertCircle v-if="areaError" :size="18" /><CheckCircle2 v-else :size="18" />{{ areaError || areaNotice }}</div>
         <div v-if="loading" class="panel vue-state"><LoaderCircle class="spin" :size="22" /><span>正在加载…</span></div>
 
         <template v-else-if="data">
           <div class="cards"><div class="card"><div class="n">{{ data.summary.playing }}</div><div class="l">正在播放</div></div><div class="card"><div class="n">{{ data.summary.servers }}</div><div class="l">服务器</div></div><div class="card"><div class="n">{{ data.summary.users }}</div><div class="l">用户总数</div></div><div class="card"><div class="n">{{ data.summary.disabled }}</div><div class="l">已停用</div></div><div class="card"><div class="n">{{ data.summary.expiring }}</div><div class="l">即将到期</div></div><div class="card"><div class="n">{{ data.watch_time.hours }}h</div><div class="l">{{ data.watch_time.date }} 观看时长</div></div></div>
-          <section class="panel"><div class="row" style="justify-content:space-between"><h2>正在播放</h2><span class="small muted">每 {{ data.poll_interval }} 秒自动刷新</span></div><div v-if="!data.sessions.length" class="empty">当前没有正在播放的会话。</div><table v-else><thead><tr><th>用户</th><th>内容</th><th>客户端</th><th>进度</th><th>操作</th></tr></thead><tbody><tr v-for="session in data.sessions" :key="`${session.server_id}:${session.session_id}`"><td>{{ session.username || '—' }}</td><td>{{ session.item_name || session.title || '—' }}</td><td>{{ session.client || session.device_name || '—' }}</td><td>{{ session.progress_percent ?? '—' }}{{ session.progress_percent != null ? '%' : '' }}</td><td><button class="danger sm" type="button" @click="stopSession(session)">停止</button></td></tr></tbody></table></section>
-          <section class="panel"><div class="vue-section-heading watch-time-heading"><div><h2>用户观看时长排行</h2><p class="hint">只统计已结束的播放记录，按观看时长排序。</p></div><div class="watch-date-controls"><div class="watch-date-picker"><span class="watch-date-label">选择日期</span><button class="secondary sm watch-date-trigger" type="button" aria-haspopup="dialog" :aria-expanded="watchDatePickerOpen" @click="openWatchDatePicker">{{ data.watch_time.date }}</button><div v-if="watchDatePickerOpen" class="watch-date-popover" role="dialog" aria-label="选择观看时长日期"><div class="watch-date-popover-head"><button class="icon-button" type="button" aria-label="上个月" title="上个月" :disabled="watchDatePreviousDisabled" @click="shiftWatchDateMonth(-1)"><ChevronLeft :size="17" /></button><strong>{{ watchDateMonthLabel }}</strong><button class="icon-button" type="button" aria-label="下个月" title="下个月" :disabled="watchDateNextDisabled" @click="shiftWatchDateMonth(1)"><ChevronRight :size="17" /></button></div><div class="watch-date-weekdays"><span v-for="weekday in watchWeekdays" :key="weekday">{{ weekday }}</span></div><div class="watch-date-grid"><button v-for="day in watchDateDays" :key="day.iso" class="watch-date-day" :class="{ muted: !day.inMonth, selected: day.iso === data.watch_time.date }" type="button" :disabled="day.disabled" @click="selectWatchDate(day)">{{ day.label }}</button></div><div class="watch-date-actions"><button class="secondary sm" type="button" :disabled="watchTimeLoading || data.watch_time.date === data.watch_time.max_date" @click="returnToToday">今天</button><button class="primary sm" type="button" @click="closeWatchDatePicker">完成</button></div></div></div></div></div><div v-if="watchTimeError" class="msg error" role="alert"><AlertCircle :size="16" />{{ watchTimeError }}</div><div v-else-if="!data.watch_time.users.length" class="empty">{{ data.watch_time.date }} 暂无已完成的播放记录。</div><table v-else><thead><tr><th>用户</th><th>服务器</th><th>播放次数</th><th>观看时长</th></tr></thead><tbody><tr v-for="(user, index) in data.watch_time.users" :key="`${user.server_id ?? user.username}:${user.emby_user_id ?? index}`"><td>{{ user.username || '—' }}</td><td>{{ user.server_name || '—' }}</td><td>{{ user.plays }}</td><td>{{ playbackDuration(user.seconds ?? user.hours * 3600) }}</td></tr></tbody></table></section>
+          <section class="panel"><div class="row" style="justify-content:space-between"><h2>正在播放</h2><span class="small muted">{{ online ? `每 ${data.poll_interval} 秒自动刷新` : '自动刷新已暂停' }}</span></div><div v-if="!data.sessions.length" class="empty">当前没有正在播放的会话。</div><table v-else><thead><tr><th>用户</th><th>内容</th><th>客户端</th><th>进度</th><th>操作</th></tr></thead><tbody><tr v-for="session in data.sessions" :key="`${session.server_id}:${session.session_id}`"><td>{{ session.username || '—' }}</td><td>{{ session.item_name || session.title || '—' }}</td><td>{{ session.client || session.device_name || '—' }}</td><td>{{ session.progress_percent ?? '—' }}{{ session.progress_percent != null ? '%' : '' }}</td><td><button class="danger sm" type="button" :disabled="Boolean(busy) || !online" @click="stopSession(session)">停止</button></td></tr></tbody></table></section>
+          <section class="panel"><div class="vue-section-heading watch-time-heading"><div><h2>用户观看时长排行</h2><p class="hint">只统计已结束的播放记录，按观看时长排序。</p></div><div class="watch-date-controls"><div class="watch-date-picker"><span class="watch-date-label">选择日期</span><button class="secondary sm watch-date-trigger" type="button" aria-haspopup="dialog" :aria-expanded="watchDatePickerOpen" :disabled="!online" @click="openWatchDatePicker"><LoaderCircle v-if="watchTimeLoading" class="spin" :size="14" />{{ watchTimeLoading ? '加载中…' : data.watch_time.date }}</button><div v-if="watchDatePickerOpen" class="watch-date-popover" role="dialog" aria-label="选择观看时长日期"><div class="watch-date-popover-head"><button class="icon-button" type="button" aria-label="上个月" title="上个月" :disabled="watchDatePreviousDisabled" @click="shiftWatchDateMonth(-1)"><ChevronLeft :size="17" /></button><strong>{{ watchDateMonthLabel }}</strong><button class="icon-button" type="button" aria-label="下个月" title="下个月" :disabled="watchDateNextDisabled" @click="shiftWatchDateMonth(1)"><ChevronRight :size="17" /></button></div><div class="watch-date-weekdays"><span v-for="weekday in watchWeekdays" :key="weekday">{{ weekday }}</span></div><div class="watch-date-grid"><button v-for="day in watchDateDays" :key="day.iso" class="watch-date-day" :class="{ muted: !day.inMonth, selected: day.iso === data.watch_time.date }" type="button" :disabled="day.disabled" @click="selectWatchDate(day)">{{ day.label }}</button></div><div class="watch-date-actions"><button class="secondary sm" type="button" :disabled="watchTimeLoading || data.watch_time.date === data.watch_time.max_date" @click="returnToToday">今天</button><button class="primary sm" type="button" @click="closeWatchDatePicker">完成</button></div></div></div></div></div><div v-if="watchTimeError" class="msg error" role="alert"><AlertCircle :size="16" />{{ watchTimeError }}</div><div v-else-if="!data.watch_time.users.length" class="empty">{{ data.watch_time.date }} 暂无已完成的播放记录。</div><table v-else><thead><tr><th>用户</th><th>服务器</th><th>播放次数</th><th>观看时长</th></tr></thead><tbody><tr v-for="(user, index) in data.watch_time.users" :key="`${user.server_id ?? user.username}:${user.emby_user_id ?? index}`"><td>{{ user.username || '—' }}</td><td>{{ user.server_name || '—' }}</td><td>{{ user.plays }}</td><td>{{ playbackDuration(user.seconds ?? user.hours * 3600) }}</td></tr></tbody></table></section>
           <section class="panel"><div class="row" style="justify-content:space-between"><h2>播放趋势</h2><span class="small muted">最近 7 天</span></div><div class="chart-bars" aria-label="最近 7 天播放次数"><div v-for="point in data.trend" :key="point.date" class="chart-bar" :title="`${point.date}：${point.plays} 次`"><i :style="{ height: `${(point.plays / maxPlays) * 100}%` }"></i><span>{{ point.date.slice(5) }}</span></div></div></section>
           <section class="panel"><h2>服务器状态</h2><div v-if="!data.servers.length" class="empty">还没有添加服务器。</div><table v-else><thead><tr><th>名称</th><th>地址</th><th>版本</th><th>状态</th><th>最近成功</th></tr></thead><tbody><tr v-for="server in data.servers" :key="server.id"><td>{{ server.name }}</td><td class="small muted">{{ server.base_url || '—' }}</td><td>{{ server.server_version || '—' }}</td><td><span class="badge" :class="server.status === 'ok' ? 'ok' : server.status === 'error' ? 'off' : ''">{{ server.status === 'ok' ? '正常' : server.status === 'error' ? '异常' : '已暂停' }}</span></td><td class="small muted">{{ formatDateTime(server.last_ok_at) }}</td></tr></tbody></table></section>
           <section class="panel"><h2>最近动作</h2><div v-if="!data.logs.length" class="empty">暂无记录</div><table v-else><tbody><tr v-for="log in data.logs" :key="`${log.created_at}:${log.action}`"><td class="small muted">{{ formatDateTime(log.created_at) }}</td><td>{{ ['user_policy_updated', 'emby_policy_updated', 'policy_updated'].includes(log.action) ? '播放策略' : log.action }}</td><td>{{ log.detail || '—' }}</td></tr></tbody></table></section>
@@ -906,7 +1004,7 @@ onBeforeUnmount(cleanup);
 
         <template v-else-if="pageData && currentPath === '/users'">
           <section class="panel"><h2>创建用户</h2><form class="grid" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr))" @submit.prevent="addUser"><label>服务器<select v-model="userForm.server_id" required><option value="" disabled>选择服务器</option><option v-for="server in servers" :key="server.id" :value="server.id">{{ server.name }}</option></select></label><label>用户名<input v-model="userForm.username" required></label><label>密码<input v-model="userForm.password" type="password" required></label><label class="row"><input v-model="userForm.ordinary_registration" type="checkbox">普通注册</label><label class="row"><input v-model="userForm.allow_playback" type="checkbox">允许播放</label><button class="primary" type="submit">创建用户</button></form></section>
-          <section class="panel"><div class="row" style="justify-content:space-between"><h2>用户列表</h2><span class="muted small">{{ users.length }} 个用户</span></div><div v-if="!users.length" class="empty">暂无用户。</div><div v-else class="user-card-grid"><article v-for="user in users" :key="user.id" class="user-card" role="button" tabindex="0" @click="openUserDetails(user)" @keydown.enter="openUserDetails(user)"><div class="user-card-header"><div class="user-avatar"><Users :size="20" /></div><div class="user-card-title"><h3>{{ user.username }}</h3><span class="muted small">{{ user.server_name || '未分配服务器' }}</span></div><span class="badge" :class="user.is_disabled ? 'off' : 'ok'">{{ user.is_disabled ? '已停用' : '正常' }}</span></div><div class="user-card-facts"><span><ShieldCheck :size="14" />{{ user.playback_enabled ? '允许播放' : '禁止播放' }}</span><span><CalendarClock :size="14" />{{ user.expires_at ? formatDateTime(user.expires_at) : '永久账户' }}</span><span>{{ user.portal_enabled ? '用户端已开通' : '用户端未开通' }}</span></div><div class="user-card-actions" @click.stop><button class="sm" type="button" :disabled="user.is_admin" :title="user.is_admin ? '管理员账号不可停用' : ''" @click="updateUser(user, { disabled: !user.is_disabled })">{{ user.is_disabled ? '启用' : '停用' }}</button><button class="sm" type="button" @click="updateUser(user, { playback_enabled: !user.playback_enabled })">切换播放</button><button v-if="!user.is_admin" class="danger sm icon-action" type="button" aria-label="删除用户" title="删除用户" @click="deleteUser(user)"><Trash2 :size="14" /></button><span v-else class="muted small">管理员账号</span></div></article></div></section>
+          <section class="panel"><div class="row" style="justify-content:space-between"><h2>用户列表</h2><span class="muted small">{{ users.length }} 个用户</span></div><div v-if="!users.length" class="empty">暂无用户。</div><div v-else class="user-card-grid"><article v-for="user in users" :key="user.id" class="user-card" role="button" tabindex="0" @click="openUserDetails(user)" @keydown.enter.self="openUserDetails(user)"><div class="user-card-header"><div class="user-avatar"><Users :size="20" /></div><div class="user-card-title"><h3>{{ user.username }}</h3><span class="muted small">{{ user.server_name || '未分配服务器' }}</span></div><span class="badge" :class="user.is_disabled ? 'off' : 'ok'">{{ user.is_disabled ? '已停用' : '正常' }}</span></div><div class="user-card-facts"><span><ShieldCheck :size="14" />{{ user.playback_enabled ? '允许播放' : '禁止播放' }}</span><span><CalendarClock :size="14" />{{ user.expires_at ? formatDateTime(user.expires_at) : '永久账户' }}</span><span>{{ user.portal_enabled ? '用户端已开通' : '用户端未开通' }}</span></div><div class="user-card-actions" @click.stop><button class="sm" type="button" :disabled="user.is_admin" :title="user.is_admin ? '管理员账号不可停用' : ''" @click="updateUser(user, { disabled: !user.is_disabled })">{{ user.is_disabled ? '启用' : '停用' }}</button><button class="sm" type="button" @click="updateUser(user, { playback_enabled: !user.playback_enabled })">切换播放</button><button v-if="!user.is_admin" class="danger sm icon-action" type="button" aria-label="删除用户" title="删除用户" @click="deleteUser(user)"><Trash2 :size="14" /></button><span v-else class="muted small">管理员账号</span></div></article></div></section>
         </template>
 
         <template v-else-if="pageData && currentPath === '/servers'">
@@ -915,49 +1013,85 @@ onBeforeUnmount(cleanup);
         </template>
 
         <template v-else-if="pageData && currentPath === '/requests'">
-          <section class="panel"><div class="row request-filter-row"><button v-for="state in ['pending','in_library','rejected','all']" :key="state" class="sm" :class="{ secondary: requestState === state }" type="button" @click="requestState = state; loadResource()">{{ state === 'pending' ? '待处理' : state === 'in_library' ? '已入库' : state === 'rejected' ? '已忽略' : '全部' }}</button></div></section>
-          <div v-if="!requestGroups.length" class="panel empty"><Film :size="28" /><span>暂无求片记录。</span></div><div v-else class="request-admin-grid"><article v-for="group in requestGroups" :key="groupKey(group)" class="request-admin-card request-admin-card-clickable" role="button" tabindex="0" @click="openRequestDetails(group)" @keydown.enter="openRequestDetails(group)"><div class="request-head"><img class="request-poster" :src="group.poster_local_url || group.poster_url || '/static/logoicon.png'" :alt="group.title" loading="lazy"><div class="request-main"><h2>{{ group.title }}</h2><p class="meta">{{ group.media_type === 'movie' ? '电影' : '电视剧' }} · {{ group.year || '年份未知' }} · TMDB {{ group.tmdb_id }}</p><p class="overview">{{ group.overview || '暂无简介' }}</p><div class="request-card-meta"><span class="badge" :class="group.status === 'pending' ? 'pending' : group.status === 'in_library' ? 'ok' : 'off'">{{ group.status === 'pending' ? '待处理' : group.status === 'in_library' ? '已入库' : '已忽略' }}</span><span v-if="group.media_type === 'tv' && requestSeasonLabel(group.season_numbers)" class="badge info">{{ requestSeasonLabel(group.season_numbers) }}</span><span class="muted small">{{ group.items?.length || 0 }} 位用户求片</span></div></div></div><div class="request-users request-card-users"><div v-for="item in (group.items || []).slice(0, 3)" :key="item.id" class="request-user-line"><span>{{ item.username }}</span><span class="muted">{{ item.note || '无备注' }}<template v-if="item.season_numbers?.length"> · {{ requestSeasonLabel(item.season_numbers) }}</template></span><time>{{ formatDateTime(item.created_at) }}</time></div><span v-if="(group.items || []).length > 3" class="muted small">还有 {{ group.items.length - 3 }} 条记录</span></div><div v-if="group.status === 'pending'" class="request-actions row" @click.stop><button class="primary sm" type="button" @click="confirmRequest(group)">确认入库</button><form class="reject-form" @submit.prevent="rejectRequest(group)"><input v-model="rejectReasons[groupKey(group)]" maxlength="1000" placeholder="忽略原因（可选）"><button class="danger sm" type="submit">忽略</button></form></div></article></div>
+          <section class="panel"><div class="row request-filter-row"><button v-for="state in ['pending','in_library','rejected','all']" :key="state" class="sm" :class="{ secondary: requestState === state }" type="button" :aria-pressed="requestState === state" :disabled="Boolean(busy) || !online" @click="requestState !== state && (requestState = state, loadResource())">{{ state === 'pending' ? '待处理' : state === 'in_library' ? '已入库' : state === 'rejected' ? '已忽略' : '全部' }}</button></div></section>
+          <div v-if="!requestGroups.length" class="panel empty"><Film :size="28" /><span>暂无求片记录。</span></div><div v-else class="request-admin-grid"><article v-for="group in requestGroups" :key="groupKey(group)" class="request-admin-card request-admin-card-clickable" role="button" tabindex="0" @click="openRequestDetails(group)" @keydown.enter.self="openRequestDetails(group)"><div class="request-head"><img class="request-poster" :src="group.poster_local_url || group.poster_url || '/static/logoicon.png'" :alt="group.title" loading="lazy"><div class="request-main"><h2>{{ group.title }}</h2><p class="meta">{{ group.media_type === 'movie' ? '电影' : '电视剧' }} · {{ group.year || '年份未知' }} · TMDB {{ group.tmdb_id }}</p><p class="overview">{{ group.overview || '暂无简介' }}</p><div class="request-card-meta"><span class="badge" :class="group.status === 'pending' ? 'pending' : group.status === 'in_library' ? 'ok' : 'off'">{{ group.status === 'pending' ? '待处理' : group.status === 'in_library' ? '已入库' : '已忽略' }}</span><span v-if="group.media_type === 'tv' && requestSeasonLabel(group.season_numbers)" class="badge info">{{ requestSeasonLabel(group.season_numbers) }}</span><span class="muted small">{{ group.items?.length || 0 }} 位用户求片</span></div></div></div><div class="request-users request-card-users"><div v-for="item in (group.items || []).slice(0, 3)" :key="item.id" class="request-user-line"><span>{{ item.username }}</span><span class="muted">{{ item.note || '无备注' }}<template v-if="item.season_numbers?.length"> · {{ requestSeasonLabel(item.season_numbers) }}</template></span><time>{{ formatDateTime(item.created_at) }}</time></div><span v-if="(group.items || []).length > 3" class="muted small">还有 {{ group.items.length - 3 }} 条记录</span></div><div v-if="group.status === 'pending'" class="request-actions row" @click.stop><button class="primary sm" type="button" @click="confirmRequest(group)">确认入库</button><form class="reject-form" @submit.prevent="rejectRequest(group)"><input v-model="rejectReasons[groupKey(group)]" maxlength="1000" placeholder="忽略原因（可选）"><button class="danger sm" type="submit">忽略</button></form></div></article></div>
         </template>
 
         <template v-else-if="pageData && currentPath === '/codes'">
           <section class="panel"><h2>生成兑换码</h2><form class="grid" style="grid-template-columns:repeat(auto-fit,minmax(130px,1fr))" @submit.prevent="generateCodes"><label>时长<input v-model.number="codeForm.amount" type="number" min="1" required></label><label>单位<select v-model="codeForm.unit"><option value="minute">分钟</option><option value="hour">小时</option><option value="day">天</option><option value="year">年</option></select></label><label>数量<input v-model.number="codeForm.quantity" type="number" min="1" max="100" required></label><label>备注<input v-model="codeForm.note"></label><button class="primary" type="submit">生成</button></form></section>
-          <section class="panel"><h2>兑换码列表</h2><div v-if="!codes.length" class="empty">暂无兑换码。</div><table v-else><thead><tr><th>兑换码</th><th>时长</th><th>状态</th><th>使用者</th><th>操作</th></tr></thead><tbody><tr v-for="code in codes" :key="code.id"><td><code>{{ code.code }}</code></td><td>{{ code.amount }} {{ code.unit }}</td><td>{{ code.used ? '已使用' : '未使用' }}</td><td>{{ code.used_by_username || '—' }}</td><td><button v-if="!code.used" class="danger sm" type="button" @click="deleteCode(code)"><Trash2 :size="14" /></button></td></tr></tbody></table></section>
+          <section class="panel"><h2>兑换码列表</h2><div v-if="!codes.length" class="empty">暂无兑换码。</div><table v-else><thead><tr><th>兑换码</th><th>时长</th><th>状态</th><th>使用者</th><th>操作</th></tr></thead><tbody><tr v-for="code in codes" :key="code.id"><td><code>{{ code.code }}</code></td><td>{{ code.amount }} {{ code.unit }}</td><td>{{ code.used ? '已使用' : '未使用' }}</td><td>{{ code.used_by_username || '—' }}</td><td><button v-if="!code.used" class="danger sm" type="button" aria-label="删除兑换码" title="删除兑换码" :disabled="Boolean(busy) || !online" @click="deleteCode(code)"><Trash2 :size="14" /></button></td></tr></tbody></table></section>
         </template>
 
-        <template v-else-if="currentPath === '/history'"><section class="panel history-panel"><div class="vue-section-heading"><div><h2>播放历史</h2><p class="hint">最近播放记录按时间倒序显示。</p></div><button class="secondary sm" type="button" :disabled="loading" @click="loadResource()"><RefreshCw :class="{ spin: loading }" :size="15" />刷新</button></div><div v-if="loading" class="vue-state compact"><LoaderCircle class="spin" :size="22" />正在加载历史…</div><div v-else-if="error" class="msg error" role="alert"><AlertCircle :size="18" />{{ error }}<a v-if="error.includes('登录')" href="/login" class="button-link">重新登录</a></div><div v-else-if="!history.length" class="empty">暂无播放记录。</div><table v-else><thead><tr><th>用户</th><th>内容</th><th>客户端</th><th>开始时间</th><th>观看秒数</th></tr></thead><tbody><tr v-for="row in history" :key="row.id"><td>{{ row.username || '—' }}</td><td>{{ row.item_name || '—' }}</td><td>{{ row.client || '—' }}</td><td>{{ formatDateTime(row.started_at) }}</td><td>{{ Math.round(row.watched_seconds || 0) }}</td></tr></tbody></table></section></template>
+        <template v-else-if="currentPath === '/history'"><section class="panel history-panel"><div class="vue-section-heading"><div><h2>播放历史</h2><p class="hint">最近播放记录按时间倒序显示。</p></div></div><div v-if="loading" class="vue-state compact"><LoaderCircle class="spin" :size="22" />正在加载历史…</div><div v-else-if="error" class="msg error" role="alert"><AlertCircle :size="18" />{{ error }}</div><div v-else-if="!history.length" class="empty">暂无播放记录。</div><table v-else><thead><tr><th>用户</th><th>内容</th><th>客户端</th><th>开始时间</th><th>观看秒数</th></tr></thead><tbody><tr v-for="row in history" :key="row.id"><td>{{ row.username || '—' }}</td><td>{{ row.item_name || '—' }}</td><td>{{ row.client || '—' }}</td><td>{{ formatDateTime(row.started_at) }}</td><td>{{ Math.round(row.watched_seconds || 0) }}</td></tr></tbody></table></section></template>
         <template v-else-if="pageData && currentPath === '/logs'"><section class="panel"><div class="vue-section-heading"><div><h2>操作日志</h2><p class="hint">显示全部日志，可按级别筛选。</p></div><label class="small">级别<select :value="logLevel" @change="changeLogLevel(($event.target as HTMLSelectElement).value)"><option value="all">全部</option><option value="info">INFO</option><option value="warning">WARNING</option><option value="error">ERROR</option></select></label></div><div v-if="!logs.length" class="empty">暂无日志。</div><table v-else><thead><tr><th>时间</th><th>级别</th><th>动作</th><th>详情</th></tr></thead><tbody><tr v-for="row in logs" :key="row.id"><td>{{ formatDateTime(row.created_at) }}</td><td>{{ row.level }}</td><td>{{ row.action }}</td><td>{{ row.detail || '—' }}</td></tr></tbody></table><div class="row" style="justify-content:flex-end;gap:8px;margin-top:12px"><button class="secondary sm" type="button" :disabled="logPage <= 1 || loading" @click="changeLogPage(-1)">上一页</button><span class="small muted">第 {{ pageData.page || 1 }} 页</span><button class="secondary sm" type="button" :disabled="!logsHasNext || loading" @click="changeLogPage(1)">下一页</button></div></section></template>
-        <template v-else-if="currentPath === '/settings' && false"><section class="panel settings-panel"><div class="vue-section-heading"><div><h2>运行设置</h2><p class="hint">保存后立即应用；敏感字段留空表示保持原值。</p></div><button class="primary" type="submit" form="settings-form" :disabled="busy === 'save-settings'"><LoaderCircle v-if="busy === 'save-settings'" class="spin" :size="16" />保存设置</button></div><div v-if="error" class="msg error" role="alert"><AlertCircle :size="18" />{{ error }}<a v-if="error.includes('登录')" href="/login" class="button-link">重新登录</a></div><div v-if="settingsError" class="msg error" role="alert"><AlertCircle :size="18" />{{ settingsError }}</div><div v-if="settingsNotice" class="msg notice" role="status"><CheckCircle2 :size="18" />{{ settingsNotice }}</div><form id="settings-form" class="grid settings-grid" @submit.prevent="saveSettings"><label v-for="row in settings" :key="row.name" :class="row.kind === 'bool' ? 'row' : ''"><template v-if="row.kind === 'bool'"><input v-model="row.value" type="checkbox">{{ row.label }}</template><template v-else><span>{{ row.label }}</span><input v-model="row.value" :type="row.kind === 'secret' ? 'password' : row.kind === 'int' ? 'number' : 'text'" :min="row.min ?? undefined" :max="row.max ?? undefined" :placeholder="row.kind === 'secret' && row.configured ? '已配置，留空保持' : ''"></template><small v-if="row.hint" class="muted">{{ row.hint }}</small></label></form><div class="settings-actions"><button class="secondary sm" type="button" :disabled="settingsBusy !== ''" @click="testSetting('tmdb')"><LoaderCircle v-if="settingsBusy === 'tmdb'" class="spin" :size="15" />测试 TMDB/代理</button><button class="secondary sm" type="button" :disabled="settingsBusy !== ''" @click="testSetting('webhook')"><LoaderCircle v-if="settingsBusy === 'webhook'" class="spin" :size="15" />测试 Webhook</button><button class="secondary sm" type="button" :disabled="settingsBusy !== ''" @click="testSetting('telegram')"><LoaderCircle v-if="settingsBusy === 'telegram'" class="spin" :size="15" />测试 Telegram</button><button class="secondary sm" type="button" :disabled="settingsBusy !== ''" @click="testSetting('wecom')"><LoaderCircle v-if="settingsBusy === 'wecom'" class="spin" :size="15" />测试企业微信</button></div><section class="wecom-menu-card" aria-labelledby="wecom-menu-title"><div class="vue-section-heading"><div><h3 id="wecom-menu-title">企业微信菜单</h3><p class="hint">同步、读取或删除当前应用菜单；不会显示 Secret、Token 等凭据。</p></div><Settings :size="18" /></div><p v-if="!wecomConfigured" class="msg notice" role="status"><AlertCircle :size="16" />企业微信尚未配置完整，菜单操作暂不可用。</p><div class="settings-actions"><button class="secondary sm" type="button" :disabled="menuBusy !== '' || !online || !wecomConfigured" @click="readWecomMenu"><LoaderCircle v-if="menuBusy === 'read'" class="spin" :size="15" /><RefreshCw v-else :size="15" />读取菜单</button><button class="primary sm" type="button" :disabled="menuBusy !== '' || !online || !wecomConfigured" @click="syncWecomMenu"><LoaderCircle v-if="menuBusy === 'sync'" class="spin" :size="15" />同步菜单</button><button class="danger sm" type="button" :disabled="menuBusy !== '' || !online || !wecomConfigured" @click="deleteWecomMenu"><LoaderCircle v-if="menuBusy === 'delete'" class="spin" :size="15" />删除菜单</button></div><div v-if="menuError" class="msg error" role="alert"><AlertCircle :size="16" />{{ menuError }}<a v-if="menuError.includes('登录')" href="/login" class="button-link">重新登录</a></div><div v-else-if="menuNotice" class="msg notice" role="status"><CheckCircle2 :size="16" />{{ menuNotice }}</div><div v-if="menuBusy === 'read'" class="vue-state compact"><LoaderCircle class="spin" :size="20" />正在读取菜单…</div><div v-else-if="wecomMenu && wecomMenuItems.length" class="wecom-menu-list"><div v-for="item in wecomMenuItems" :key="item.name" class="wecom-menu-item"><strong>{{ item.name }}</strong><span v-if="item.children.length" class="muted">{{ item.children.join('、') }}</span><span v-else class="muted">暂无子菜单</span></div></div><p v-else-if="wecomMenu && !wecomMenuItems.length" class="empty compact">当前未配置菜单。</p></section></section></template>
         </template>
         <template v-if="currentPath === '/settings'">
           <section class="panel settings-panel settings-panel-redesign">
             <div class="vue-section-heading settings-heading">
-              <div><h2>运行设置</h2><p class="hint">常规参数和通知渠道分开管理；敏感字段留空表示保持原值。</p></div>
-              <button class="primary" type="button" :disabled="busy === 'save-settings' || loading" @click="saveSettings"><LoaderCircle v-if="busy === 'save-settings'" class="spin" :size="16" />保存设置</button>
+              <div><h2>运行设置</h2><p class="hint">保存当前分类的设置。敏感字段留空时保留已保存的值。</p></div>
             </div>
-            <div class="settings-tabs" role="tablist" aria-label="设置分类">
-              <button type="button" role="tab" :aria-selected="settingsTab === 'general'" :class="{ on: settingsTab === 'general' }" @click="settingsTab = 'general'"><Settings :size="16" />常规设置</button>
-              <button type="button" role="tab" :aria-selected="settingsTab === 'notifications'" :class="{ on: settingsTab === 'notifications' }" @click="settingsTab = 'notifications'"><Bell :size="16" />通知</button>
+            <div v-if="loading" class="vue-state" role="status"><LoaderCircle class="spin" :size="22" />正在加载设置…</div>
+            <div v-else-if="error" class="msg error row" role="alert">
+              <AlertCircle :size="18" />{{ error }}
+              <button class="secondary sm" type="button" :disabled="!online" @click="load">重试</button>
             </div>
-            <template v-if="settingsTab === 'general'">
-              <div v-if="error" class="msg error" role="alert"><AlertCircle :size="18" />{{ error }}<a v-if="error.includes('登录')" href="/login" class="button-link">重新登录</a></div>
-              <div v-if="settingsError" class="msg error" role="alert"><AlertCircle :size="18" />{{ settingsError }}<a v-if="settingsError.includes('登录')" href="/login" class="button-link">重新登录</a></div>
-              <div v-if="settingsNotice" class="msg notice" role="status"><CheckCircle2 :size="18" />{{ settingsNotice }}</div>
-              <form id="settings-form" class="grid settings-grid" @submit.prevent="saveSettings">
-                <label v-for="row in generalSettings" :key="row.name" :class="row.kind === 'bool' ? 'row' : ''">
-                  <template v-if="row.kind === 'bool'"><input v-model="row.value" type="checkbox"><span>{{ settingLabel(row) }}</span></template>
-                  <template v-else><span>{{ settingLabel(row) }}</span><input v-model="row.value" :type="row.kind === 'secret' ? 'password' : row.kind === 'int' ? 'number' : 'text'" :min="row.min ?? undefined" :max="row.max ?? undefined" :placeholder="settingPlaceholder(row)"></template>
-                  <small v-if="settingHint(row)" class="muted">{{ settingHint(row) }}</small>
-                </label>
-                <label v-if="registrationEnabled" class="registration-target-field">
-                  <span>默认注册服务器</span>
-                  <select v-model="registrationServerId" :disabled="!registrationServers.length">
-                    <option :value="null">请选择服务器</option>
-                    <option v-for="server in registrationServers" :key="server.id" :value="server.id">{{ server.name }}</option>
-                  </select>
-                  <small class="muted">开放注册后，新用户将在此服务器创建；请先选择并保存。</small>
-                </label>
-                <p v-if="registrationEnabled && !registrationServers.length" class="msg notice">暂无启用的服务器，开放注册暂不可用。</p>
-               </form>
+            <template v-if="pageData && !loading">
+              <div class="settings-toolbar">
+                <div class="settings-controls">
+                  <div class="settings-tabs" role="tablist" aria-label="设置分类">
+                    <button type="button" role="tab" :aria-selected="settingsTab === 'general'" :class="{ on: settingsTab === 'general' }" @click="settingsTab = 'general'"><Settings :size="16" />常规设置</button>
+                    <button type="button" role="tab" :aria-selected="settingsTab === 'notifications'" :class="{ on: settingsTab === 'notifications' }" @click="settingsTab = 'notifications'"><Bell :size="16" />通知</button>
+                  </div>
+                  <button class="primary" type="submit" form="settings-form" :disabled="Boolean(busy || settingsBusy || refreshing || notificationDialogBusy) || !online">
+                    <LoaderCircle v-if="busy === 'save-settings'" class="spin" :size="16" /><Save v-else :size="16" />{{ busy === 'save-settings' ? '保存中' : '保存设置' }}
+                  </button>
+                </div>
+                <div v-if="!online" class="msg notice" role="status"><WifiOff :size="17" />当前离线，保存和连接测试已禁用。</div>
+                <div v-else-if="settingsError" class="msg error" role="alert"><AlertCircle :size="16" />{{ settingsError }}<a v-if="settingsError === sessionExpired" href="/login" class="button-link">重新登录</a></div>
+                <div v-else-if="settingsNotice" class="msg notice" role="status"><CheckCircle2 :size="16" />{{ settingsNotice }}</div>
+              </div>
+              <form id="settings-form" @submit.prevent="saveSettings" @input="settingsNotice = settingsError = ''">
+              <fieldset class="settings-body" :disabled="busy === 'save-settings' || refreshing">
+              <template v-if="settingsTab === 'general'">
+                <section v-for="group in generalSettings" :key="group.label" class="settings-group" @input="group.connection && delete connectionResult[group.connection]">
+                  <h3>{{ group.label }}</h3>
+                  <fieldset class="grid settings-grid" :disabled="settingsBusy === group.connection">
+                    <template v-for="row in group.rows" :key="row.name">
+                      <label>
+                        <span v-if="row.kind === 'bool'" class="row"><input v-model="row.value" type="checkbox">{{ settingLabel(row) }}</span>
+                        <template v-else>
+                          <span>{{ settingLabel(row) }}</span>
+                          <select v-if="row.name === 'log_level'" v-model="row.value"><option v-for="level in ['DEBUG', 'INFO', 'WARNING', 'ERROR']" :key="level">{{ level }}</option></select>
+                          <input v-else v-model="row.value" :type="row.sensitive || row.kind === 'secret' ? 'password' : row.kind === 'int' ? 'number' : 'text'"
+                            :min="row.min ?? undefined" :max="row.max ?? undefined" :readonly="row.min != null && row.min === row.max"
+                            :placeholder="settingPlaceholder(row)" autocomplete="off">
+                        </template>
+                        <small v-if="settingHint(row)" class="muted">{{ settingHint(row) }}</small>
+                      </label>
+                      <label v-if="row.name === 'registration_enabled' && registrationEnabled" class="registration-target-field">
+                        <span>默认注册服务器</span>
+                        <select v-model="registrationServerId" :disabled="!registrationServers.length">
+                          <option :value="null">请选择服务器</option>
+                          <option v-for="server in registrationServers" :key="server.id" :value="server.id">{{ server.name }}</option>
+                        </select>
+                        <small class="muted">{{ registrationServers.length ? '自助注册的新用户将在此服务器创建。' : '暂无启用的服务器，开放注册暂不可用。' }}</small>
+                      </label>
+                    </template>
+                  </fieldset>
+                  <div v-if="group.connection" :id="`connection-result-${group.connection}`" class="connection-test row">
+                    <button class="secondary sm" type="button" :disabled="Boolean(settingsBusy) || !online" @click="testSetting(group.connection)">
+                      <LoaderCircle v-if="settingsBusy === group.connection" class="spin" :size="15" />
+                      {{ group.connection === 'moviepilot' ? '测试 MoviePilot' : '测试 TMDB/代理' }}
+                    </button>
+                    <span v-if="settingsBusy === group.connection" role="status" class="small muted">正在测试连接…</span>
+                    <div v-else-if="connectionResult[group.connection]?.error" class="msg error" role="alert">
+                      <AlertCircle :size="16" />{{ connectionResult[group.connection]?.error }}
+                      <a v-if="connectionResult[group.connection]?.error === sessionExpired" href="/login" class="button-link">重新登录</a>
+                    </div>
+                    <div v-else-if="connectionResult[group.connection]?.notice" class="msg notice" role="status"><CheckCircle2 :size="16" />{{ connectionResult[group.connection]?.notice }}</div>
+                    <span v-else class="small muted">测试不会保存修改，空白项沿用已保存的值。</span>
+                  </div>
+                </section>
                <section class="activation-image-settings" aria-labelledby="activation-image-title">
                  <div class="vue-section-heading"><div><h3 id="activation-image-title">扫码图片</h3><p class="hint">上传后用户端“扫码”标签会显示这张图片；建议尺寸约 828 × 1124，比例约 3:4。</p></div><ImagePlus :size="20" /></div>
                  <input ref="activationFileInput" class="sr-only" type="file" accept="image/png,image/jpeg,image/webp,image/gif" @change="onActivationFileChange">
@@ -966,12 +1100,10 @@ onBeforeUnmount(cleanup);
                    <div class="activation-image-preview"><div v-if="activationImageSrc" class="activation-image-frame"><img :src="activationImageSrc" alt="扫码图片预览" @load="readActivationImageDimensions" @error="activationImageError = '图片预览加载失败，请重新上传或刷新页面。'"></div><div v-else class="activation-image-empty"><ImagePlus :size="28" /><strong>暂无扫码图片</strong><span>上传后可在此预览</span></div></div>
                    <div class="activation-image-meta"><dl><div><dt>当前状态</dt><dd>{{ activationImage ? '已配置' : '未配置' }}</dd></div><div><dt>实际尺寸</dt><dd>{{ activationImageDimensions ? activationImageDimensions.width + ' × ' + activationImageDimensions.height + 'px' : activationImage ? '读取中…' : '—' }}</dd></div><div><dt>当前比例</dt><dd>{{ activationImageDimensions ? (activationImageDimensions.width / activationImageDimensions.height).toFixed(2) + ':1' : '—' }}</dd></div><div><dt>目标比例</dt><dd>828 × 1124 · 约 3:4</dd></div><div><dt>文件信息</dt><dd>{{ activationImage ? (activationImage.mime || '图片') + ' · ' + Math.round((activationImage.size || 0) / 1024) + ' KB' : 'PNG / JPEG / WEBP / GIF，≤ 5 MiB' }}</dd></div></dl><div class="settings-actions activation-image-actions"><button class="primary sm" type="button" :disabled="activationImageBusy !== '' || !online" @click="chooseActivationImage"><LoaderCircle v-if="activationImageBusy === 'upload'" class="spin" :size="15" /><Upload v-else :size="15" />{{ activationImage ? '替换图片' : '上传图片' }}</button><button v-if="activationImage" class="danger sm" type="button" :disabled="activationImageBusy !== '' || !online" @click="clearActivationImage"><LoaderCircle v-if="activationImageBusy === 'clear'" class="spin" :size="15" /><Trash2 v-else :size="15" />清空图片</button></div></div>
                  </div>
-                 <div v-if="activationImageError" class="msg error" role="alert"><AlertCircle :size="16" />{{ activationImageError }}<a v-if="activationImageError.includes('登录')" href="/login" class="button-link">重新登录</a></div><div v-else-if="activationImageNotice" class="msg notice" role="status"><CheckCircle2 :size="16" />{{ activationImageNotice }}</div>
+                 <div v-if="activationImageError" class="msg error" role="alert"><AlertCircle :size="16" />{{ activationImageError }}<a v-if="activationImageError === sessionExpired" href="/login" class="button-link">重新登录</a></div><div v-else-if="activationImageNotice" class="msg notice" role="status"><CheckCircle2 :size="16" />{{ activationImageNotice }}</div>
                </section>
-               <div class="settings-actions"><button class="secondary sm" type="button" :disabled="settingsBusy !== '' || !online" @click="testSetting('tmdb')"><LoaderCircle v-if="settingsBusy === 'tmdb'" class="spin" :size="15" />测试 TMDB/代理</button><button class="secondary sm" type="button" :disabled="settingsBusy !== '' || !online" @click="testSetting('moviepilot')"><LoaderCircle v-if="settingsBusy === 'moviepilot'" class="spin" :size="15" />测试 MoviePilot</button></div>
-            </template>
-             <template v-else>
-               <div v-if="!online" class="msg notice" role="status"><WifiOff :size="17" />当前离线，通知测试、保存和菜单操作已禁用。</div>
+              </template>
+              <template v-else>
                <section class="notification-channel-grid" aria-label="通知渠道">
                  <button v-for="channel in notificationChannels" :key="channel.key" type="button" class="notification-provider-card" @click="openNotificationDialog(channel.key)">
                    <span class="notification-provider-icon"><component :is="channel.icon" :size="22" /></span>
@@ -987,32 +1119,31 @@ onBeforeUnmount(cleanup);
                      <label v-for="channel in notificationChannels" :key="channel.key" class="notification-switch"><input v-for="toggle in rowsFor([category.key + '.' + channel.key])" :key="toggle.name" v-model="toggle.value" type="checkbox" @change="setNotificationToggle(toggle, channel.key)"><span>{{ channel.label }}</span></label>
                    </div>
                  </div>
-                 <div v-if="settingsError" class="msg error notification-feedback" role="alert"><AlertCircle :size="16" />{{ settingsError }}</div>
-                 <div v-if="settingsNotice" class="msg notice notification-feedback" role="status"><CheckCircle2 :size="16" />{{ settingsNotice }}</div>
                </section>
                <section v-if="showsSharedChannelConfig('general')" class="notification-shared-card">
                  <label v-for="field in rowsFor(sharedNotificationFields)" :key="field.name"><span>{{ settingLabel(field) }}</span><input v-model="field.value" :type="field.kind === 'secret' ? 'password' : 'text'" :placeholder="settingPlaceholder(field)"><small v-if="settingHint(field)" class="muted">{{ settingHint(field) }}</small></label>
                </section>
-             </template>
+              </template>
+              </fieldset>
+              </form>
+            </template>
           </section>
         </template>
      </main>
     </div>
     <Teleport to="body">
       <dialog v-if="notificationDialogChannel" open class="apex-dialog notification-config-dialog" :aria-labelledby="`notification-config-title-${notificationDialogChannel}`" @click.self="closeNotificationDialog">
-        <div class="apex-dialog-panel notification-config-panel">
+        <div class="apex-dialog-panel notification-config-panel" @input="notificationDialogNotice = notificationDialogError = ''">
           <header class="apex-dialog-header"><div><span class="eyebrow">通知渠道配置</span><h2 :id="`notification-config-title-${notificationDialogChannel}`">{{ channelLabel(notificationDialogChannel) }}</h2><p class="muted small">敏感字段只用于提交到当前 Emby Apex，不会显示完整值。</p></div><button class="icon-button" type="button" aria-label="关闭通知配置" title="关闭" @click="closeNotificationDialog"><X :size="19" /></button></header>
-          <div v-if="notificationDialogError" class="msg error" role="alert"><AlertCircle :size="16" />{{ notificationDialogError }}</div>
-          <div v-else-if="notificationDialogNotice" class="msg notice" role="status"><CheckCircle2 :size="16" />{{ notificationDialogNotice }}</div>
           <div class="notification-dialog-type"><span class="notification-dialog-type-label">通知渠道类型</span><span class="notification-dialog-type-value"><component :is="channelIcon(notificationDialogChannel)" :size="18" aria-hidden="true" /><strong>{{ channelLabel(notificationDialogChannel) }}</strong></span></div>
-          <div class="notification-dialog-fields">
+          <fieldset class="notification-dialog-fields" :disabled="Boolean(notificationDialogBusy)">
             <label v-for="field in [...channelFields(notificationDialogChannel), ...rowsFor(sharedNotificationFields)]" :key="field.name" :class="field.kind === 'bool' ? 'row notification-dialog-switch' : ''">
               <template v-if="field.kind === 'bool'"><input v-model="field.value" type="checkbox"><span>{{ settingLabel(field) }}</span></template>
-              <template v-else><span>{{ settingLabel(field) }}</span><div class="notification-dialog-field-control" :class="{ 'has-icon': Boolean(settingIcon(field)) }"><component v-if="settingIcon(field)" :is="settingIcon(field)" :size="17" aria-hidden="true" /><input v-model="field.value" :type="notificationDialogChannel === 'wecom' ? 'text' : field.sensitive || field.kind === 'secret' ? 'password' : field.kind === 'int' ? 'number' : 'text'" :min="field.min ?? undefined" :max="field.max ?? undefined" :placeholder="settingPlaceholder(field)" autocomplete="off"></div></template>
+              <template v-else><span>{{ settingLabel(field) }}</span><div class="notification-dialog-field-control" :class="{ 'has-icon': Boolean(settingIcon(field)) }"><component v-if="settingIcon(field)" :is="settingIcon(field)" :size="17" aria-hidden="true" /><input v-model="field.value" :type="field.sensitive || field.kind === 'secret' ? 'password' : field.kind === 'int' ? 'number' : 'text'" :min="field.min ?? undefined" :max="field.max ?? undefined" :placeholder="settingPlaceholder(field)" autocomplete="off"></div></template>
               <small v-if="settingHint(field)" class="muted">{{ settingHint(field) }}</small>
             </label>
-          </div>
-          <section class="notification-event-compact"><h3>启用通知事件</h3><div class="notification-event-toggle-grid"><label v-for="category in notificationCategories" :key="category.key" class="notification-switch"><input v-for="toggle in rowsFor([category.key + '.' + notificationDialogChannel])" :key="toggle.name" v-model="toggle.value" type="checkbox" @change="setNotificationToggle(toggle, notificationDialogChannel!)"><span>{{ category.label }}</span></label></div></section>
+          </fieldset>
+          <section class="notification-event-compact"><h3>启用通知事件</h3><div class="notification-event-toggle-grid"><label v-for="category in notificationCategories" :key="category.key" class="notification-switch"><input v-for="toggle in rowsFor([category.key + '.' + notificationDialogChannel])" :key="toggle.name" v-model="toggle.value" type="checkbox" :disabled="Boolean(notificationDialogBusy)" @change="setNotificationToggle(toggle, notificationDialogChannel!)"><span>{{ category.label }}</span></label></div></section>
           <section v-if="notificationDialogChannel === 'wecom'" class="wecom-menu-card notification-menu-card" aria-labelledby="wecom-menu-title-dialog">
             <div class="vue-section-heading"><div><h3 id="wecom-menu-title-dialog">企业微信菜单</h3><p class="hint">读取、同步或删除当前应用菜单；不会显示任何凭据。</p></div><Building2 :size="18" /></div>
             <p v-if="!wecomConfigured" class="msg notice" role="status"><AlertCircle :size="16" />企业微信尚未配置完整，请先填写企业 ID、AgentID 和应用密钥。</p>
@@ -1020,13 +1151,20 @@ onBeforeUnmount(cleanup);
             <div v-if="menuError" class="msg error" role="alert"><AlertCircle :size="16" />{{ menuError }}</div><div v-else-if="menuNotice" class="msg notice" role="status"><CheckCircle2 :size="16" />{{ menuNotice }}</div>
             <div v-if="menuBusy === 'read'" class="vue-state compact"><LoaderCircle class="spin" :size="20" />正在读取菜单…</div><div v-else-if="wecomMenu && wecomMenuItems.length" class="wecom-menu-list"><div v-for="item in wecomMenuItems" :key="item.name" class="wecom-menu-item"><strong>{{ item.name }}</strong><span v-if="item.children.length" class="muted">{{ item.children.join('、') }}</span><span v-else class="muted">暂无子菜单</span></div></div><p v-else-if="wecomMenu && !wecomMenuItems.length" class="empty compact">当前未配置菜单。</p>
           </section>
-          <footer class="apex-dialog-actions"><button class="danger sm" type="button" :disabled="notificationDialogBusy !== ''" @click="clearNotificationChannel">清空配置</button><span class="dialog-spacer"></span><button class="secondary sm" type="button" :disabled="notificationDialogBusy !== ''" @click="testNotificationChannel"><LoaderCircle v-if="notificationDialogBusy === 'test'" class="spin" :size="15" />测试连接</button><button class="primary sm" type="button" :disabled="notificationDialogBusy !== '' || !online" @click="saveNotificationChannel"><LoaderCircle v-if="notificationDialogBusy === 'save'" class="spin" :size="15" /><Save v-else :size="15" />保存配置</button></footer>
+          <footer class="apex-dialog-actions">
+            <div v-if="notificationDialogError" class="msg error" role="alert"><AlertCircle :size="16" />{{ notificationDialogError }}<a v-if="notificationDialogError === sessionExpired" href="/login" class="button-link">重新登录</a></div>
+            <div v-else-if="notificationDialogNotice" class="msg notice" role="status"><CheckCircle2 :size="16" />{{ notificationDialogNotice }}</div>
+            <button class="danger sm" type="button" :disabled="Boolean(notificationDialogBusy) || !online" @click="clearNotificationChannel">清空配置</button>
+            <span class="dialog-spacer"></span>
+            <button class="secondary sm" type="button" :disabled="Boolean(notificationDialogBusy || settingsBusy) || !online" @click="testNotificationChannel"><LoaderCircle v-if="notificationDialogBusy === 'test'" class="spin" :size="15" />测试连接</button>
+            <button class="primary sm" type="button" :disabled="Boolean(notificationDialogBusy || settingsBusy) || !online" @click="saveNotificationChannel"><LoaderCircle v-if="notificationDialogBusy === 'save'" class="spin" :size="15" /><Save v-else :size="15" />保存配置</button>
+          </footer>
         </div>
       </dialog>
       <dialog v-if="userDialogOpen" open class="apex-dialog user-detail-dialog" aria-labelledby="user-detail-title" @click.self="closeUserDetails">
         <div class="apex-dialog-panel">
           <header class="apex-dialog-header"><div><span class="eyebrow">用户详情</span><h2 id="user-detail-title">{{ selectedUser?.username || '用户' }}</h2><p class="muted small">{{ selectedUser?.server_name || '未分配服务器' }} · {{ selectedUser?.is_admin ? '管理员账号' : '普通账号' }}</p></div><button class="icon-button" type="button" aria-label="关闭用户详情" title="关闭" @click="closeUserDetails"><X :size="19" /></button></header>
-          <div v-if="userDialogError" class="msg error" role="alert"><AlertCircle :size="16" />{{ userDialogError }}<a v-if="userDialogError.includes('登录')" href="/login" class="button-link">重新登录</a></div>
+          <div v-if="userDialogError" class="msg error" role="alert"><AlertCircle :size="16" />{{ userDialogError }}<a v-if="userDialogError === sessionExpired" href="/login" class="button-link">重新登录</a></div>
           <div v-if="userDialogNotice" class="msg notice" role="status"><CheckCircle2 :size="16" />{{ userDialogNotice }}</div>
           <form class="user-detail-form" @submit.prevent="saveUserDetails">
             <div class="user-detail-summary"><span><strong>注册时间</strong>{{ formatDateTime(selectedUser?.registered_at) }}</span><span><strong>最后同步</strong>{{ formatDateTime(selectedUser?.synced_at) }}</span><span><strong>当前播放</strong>{{ selectedUser?.is_playing ? '正在播放' : '未播放' }}</span><span><strong>最近播放</strong>{{ formatDateTime(selectedUser?.last_played_at) }}</span><span><strong>合计播放时长</strong>{{ playbackDuration(selectedUser?.total_playback_seconds) }}</span></div>
@@ -1045,7 +1183,7 @@ onBeforeUnmount(cleanup);
       <dialog v-if="selectedRequest" open class="apex-dialog request-detail-dialog" aria-labelledby="request-detail-title" @click.self="closeRequestDetails">
         <div class="apex-dialog-panel request-detail-panel">
           <header class="apex-dialog-header"><div><span class="eyebrow">求片详情</span><h2 id="request-detail-title">{{ selectedRequest.title }}</h2><p class="muted small">{{ selectedRequest.media_type === 'movie' ? '电影' : '电视剧' }} · TMDB {{ selectedRequest.tmdb_id }} · {{ selectedRequest.server_name || '当前服务器' }}</p></div><button class="icon-button" type="button" aria-label="关闭求片详情" title="关闭" @click="closeRequestDetails"><X :size="19" /></button></header>
-          <div v-if="requestDetailError" class="msg error" role="alert"><AlertCircle :size="16" />{{ requestDetailError }}<a v-if="requestDetailError.includes('登录')" href="/login" class="button-link">重新登录</a></div>
+          <div v-if="requestDetailError" class="msg error" role="alert"><AlertCircle :size="16" />{{ requestDetailError }}<a v-if="requestDetailError === sessionExpired" href="/login" class="button-link">重新登录</a></div>
           <div v-if="requestDetailNotice" class="msg notice" role="status"><CheckCircle2 :size="16" />{{ requestDetailNotice }}</div>
           <div v-if="requestDetailBusy" class="vue-state compact"><LoaderCircle class="spin" :size="23" />正在加载作品详情…</div>
           <template v-else-if="requestDetail">
@@ -1107,3 +1245,28 @@ onBeforeUnmount(cleanup);
     </Teleport>
   </div>
 </template>
+
+<style scoped>
+.settings-panel-redesign { overflow: visible; }
+.settings-toolbar { position: sticky; top: env(safe-area-inset-top, 0px); z-index: 3; background: var(--surface); border-bottom: 1px solid var(--border); padding: 8px 0; }
+.settings-controls { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.settings-controls .settings-tabs { padding: 0; margin: 0; border: 0; }
+.settings-toolbar .msg { margin: 8px 0 0; }
+.settings-body, .settings-grid, .notification-config-panel fieldset { min-width: 0; margin: 0; border: 0; padding: 0; }
+.settings-body { padding-top: 18px; }
+.settings-group + .settings-group { border-top: 1px solid var(--border); padding-top: 20px; margin-top: 20px; }
+.settings-group h3 { margin: 0 0 14px; font-size: 15px; }
+.settings-grid { grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr)); align-items: start; }
+.settings-grid label { margin: 0; display: grid; gap: 6px; min-width: 0; font-size: 13px; color: var(--text); }
+.settings-grid small { line-height: 1.5; font-size: 12px; overflow-wrap: anywhere; }
+.settings-grid input, .settings-grid select { scroll-margin-top: 135px; }
+.connection-test { margin-top: 12px; }
+.connection-test .msg, .notification-config-panel .apex-dialog-actions .msg { margin: 0; overflow-wrap: anywhere; }
+.notification-config-panel .apex-dialog-actions .msg { flex-basis: 100%; }
+@media (max-width: 480px) {
+  .settings-controls button { min-height: 42px; padding-inline: 8px; gap: 4px; font-size: 13px; }
+  .settings-controls .settings-tabs button { flex: auto; }
+  .settings-controls .settings-tabs svg { display: none; }
+  .settings-controls > button { flex-grow: 1; }
+}
+</style>

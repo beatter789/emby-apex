@@ -12,6 +12,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import services
@@ -76,15 +77,34 @@ async def _read_post_payload(request: Request) -> tuple[dict[str, Any], str]:
     return dict(form), str(form.get("csrf_token") or "")
 
 
+# The portal uses all identities for search badges, but fetches metadata only
+# when a card opens. Keep the original serializer for scope and snapshot titles.
+_CARD_FIELDS = (
+    "id", "tmdb_id", "media_source", "media_id", "media_type", "title", "year",
+    "poster_url", "poster_local_url", "status", "library_state", "season_numbers",
+    "moviepilot_subscribe_state", "note", "rejection_reason",
+)
+
+
+def _request_card(item: MediaRequest, viewer_user_id: int) -> dict[str, object]:
+    payload = _media_request_json(item, viewer_user_id=viewer_user_id)
+    return {key: payload[key] for key in _CARD_FIELDS if key in payload}
+
+
 @router.get("/requests")
-async def requests_api(request: Request, db: DbSession) -> JSONResponse:
+async def requests_api(request: Request, db: DbSession, compact: bool = False) -> JSONResponse:
     user = await _portal_api_user(request, db)
     if user is None:
         return _error("未登录或登录已失效", status_code=401)
 
-    lists = _media_request_lists_json(
-        await services.portal_media_requests(db, user), viewer_user_id=user.id
-    )
+    records = await services.portal_media_requests(db, user)
+    if compact:
+        lists = {
+            name: [_request_card(item, user.id) for item in items]
+            for name, items in records.items()
+        }
+    else:
+        lists = _media_request_lists_json(records, viewer_user_id=user.id)
     return _ok(
         {
             "pending": lists["pending"],
@@ -223,6 +243,45 @@ async def request_detail_api(
     return _ok(_media_request_json(item, viewer_user_id=user.id))
 
 
+async def _season_episodes(
+    db: AsyncSession, tmdb_id: int, season_number: int, episode_group: str | None = None
+) -> list[dict[str, Any]]:
+    await _ensure_latest_runtime_settings(db)
+    if services.moviepilot_enabled():
+        async with services.MoviePilotClient() as client:
+            return await client.season_episodes(tmdb_id, season_number, episode_group=episode_group)
+    async with services.TmdbClient() as client:
+        return await client.season_episodes(tmdb_id, season_number)
+
+
+@router.get("/requests/tmdb/tv/{tmdb_id}/season/{season_number}")
+async def search_season_api(
+    tmdb_id: int, season_number: int, request: Request, db: DbSession
+) -> JSONResponse:
+    """Search results have no local request id until the user subscribes."""
+    if await _portal_api_user(request, db) is None:
+        return _error("未登录或登录已失效", status_code=401)
+    if tmdb_id <= 0 or season_number < 0:
+        return _error("季集信息无效", status_code=400)
+    try:
+        return _ok(await _season_episodes(db, tmdb_id, season_number))
+    except Exception:
+        return _error("剧集加载失败，请重试。", status_code=502)
+
+
+def _episode_groups(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Index legacy flat episode rows without discarding other seasons."""
+    episodes = snapshot.get("episodes_info")
+    if isinstance(episodes, dict):
+        return episodes
+    groups: dict[str, list[Any]] = {}
+    if isinstance(episodes, list):
+        for row in episodes:
+            season = row.get("season_number", row.get("season", 1)) if isinstance(row, dict) else 1
+            groups.setdefault(str(season), []).append(row)
+    return groups
+
+
 @router.get("/requests/{request_id}/season/{season_number}")
 async def request_season_api(
     request_id: int, season_number: int, request: Request, db: DbSession
@@ -231,92 +290,50 @@ async def request_season_api(
     user = await _portal_api_user(request, db)
     if user is None:
         return _error("未登录或登录已失效", status_code=401)
-    item = await db.get(MediaRequest, request_id) if request_id > 0 else None
-    summary_row = None
-    if item is None and request_id < 0:
-        summary = await db.get(MediaRequestSummary, abs(request_id))
-        summary_row = summary
-        if summary is not None:
-            item = MediaRequest(
-                id=-summary.id,
-                server_id=summary.server_id,
-                managed_user_id=user.id,
-                tmdb_id=summary.tmdb_id,
-                media_type=summary.media_type,
-                title=summary.title,
-                original_title=summary.original_title,
-                year=summary.year,
-                overview=summary.overview,
-                poster_url=summary.poster_url,
-                poster_local_path=summary.poster_local_path,
-                note="",
-                status=summary.status,
-                confirmed_at=summary.processed_at if summary.status == "in_library" else None,
-                confirmed_by=summary.processed_by if summary.status == "in_library" else None,
-                rejection_reason=summary.rejection_reason,
-                poster_error="",
-                media_source="themoviedb",
-                media_id=str(summary.tmdb_id),
-                detail_snapshot=summary.detail_snapshot or "{}",
-            )
+    model = MediaRequest if request_id > 0 else MediaRequestSummary
+    item = await db.get(model, abs(request_id))
     if item is None or item.server_id != user.server_id:
         return _error("求片记录不存在", status_code=404)
-    if item.managed_user_id != user.id and item.status != "in_library":
+    if isinstance(item, MediaRequest) and item.managed_user_id != user.id and item.status != "in_library":
         return _error("无权查看该求片记录", status_code=404)
     if item.media_type != "tv" or season_number < 0:
         return _error("季集信息无效", status_code=400)
     snapshot = _json_object(item.detail_snapshot)
-    episodes = snapshot.get("episodes_info")
-    if isinstance(episodes, dict) and isinstance(episodes.get(str(season_number)), list):
-        cached_rows = episodes[str(season_number)]
-        # Older snapshots only contained episode numbers.  Treat those as
-        # incomplete so the first expansion can hydrate the real names from
-        # MoviePilot/TMDB and persist them for subsequent visits.
-        if cached_rows and all(
-            isinstance(row, dict) and str(row.get("name") or row.get("title") or "").strip()
-            for row in cached_rows
-        ):
-            return _ok(cached_rows)
-    if isinstance(episodes, list):
-        rows = [row for row in episodes if isinstance(row, dict) and int(row.get("season_number", row.get("season", 1)) or 1) == season_number]
-        if rows and all(
-            isinstance(row, dict) and str(row.get("name") or row.get("title") or "").strip()
-            for row in rows
-        ):
-            return _ok(rows)
+    cached = _episode_groups(snapshot).get(str(season_number))
+    if isinstance(cached, list) and cached and all(
+        isinstance(row, dict) and str(row.get("name") or row.get("title") or "").strip()
+        for row in cached
+    ):
+        return _ok(cached)
     if not item.tmdb_id:
-        snapshot.setdefault("episodes_info", {})
-        if not isinstance(snapshot["episodes_info"], dict):
-            snapshot["episodes_info"] = {}
-        snapshot["episodes_info"][str(season_number)] = []
-        item.detail_snapshot = json.dumps(snapshot, ensure_ascii=False)
-        if summary_row is not None:
-            summary_row.detail_snapshot = item.detail_snapshot
-        await db.commit()
         return _ok([])
-    await _ensure_latest_runtime_settings(db)
     try:
-        if services.moviepilot_enabled():
-            snapshot_group = str(snapshot.get("episode_group") or "").strip() or None
-            async with services.MoviePilotClient() as client:
-                rows = await client.season_episodes(
-                    item.tmdb_id,
-                    season_number,
-                    episode_group=snapshot_group,
-                )
-        else:
-            async with services.TmdbClient() as client:
-                rows = await client.season_episodes(item.tmdb_id, season_number)
+        rows = await _season_episodes(
+            db, item.tmdb_id, season_number, str(snapshot.get("episode_group") or "").strip() or None
+        )
     except Exception:
-        rows = []
-    snapshot.setdefault("episodes_info", {})
-    if not isinstance(snapshot["episodes_info"], dict):
-        snapshot["episodes_info"] = {}
-    snapshot["episodes_info"][str(season_number)] = rows
-    item.detail_snapshot = json.dumps(snapshot, ensure_ascii=False)
-    if summary_row is not None:
-        summary_row.detail_snapshot = item.detail_snapshot
-    await db.commit()
+        # A transient upstream failure is not an empty season. Keep the old
+        # snapshot and let just this season be retried.
+        return _error("剧集加载失败，请重试。", status_code=502)
+    if not rows:
+        return _ok([])
+
+    # Expanding several seasons concurrently must not overwrite a newer
+    # snapshot. On contention merge again, without another upstream request.
+    for _ in range(3):
+        groups = _episode_groups(snapshot)
+        groups[str(season_number)] = rows
+        snapshot["episodes_info"] = groups
+        result = await db.execute(
+            update(model)
+            .where(model.id == item.id, model.detail_snapshot == item.detail_snapshot)
+            .values(detail_snapshot=json.dumps(snapshot, ensure_ascii=False))
+        )
+        await db.commit()
+        if result.rowcount:
+            break
+        await db.refresh(item, ["detail_snapshot"])
+        snapshot = _json_object(item.detail_snapshot)
     return _ok(rows)
 
 

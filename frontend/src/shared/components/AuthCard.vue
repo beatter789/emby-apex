@@ -14,6 +14,8 @@ const props = withDefaults(defineProps<{
   confirmPasswordLabel?: string;
   error?: string;
   loading?: boolean;
+  initializing?: boolean;
+  retrySession?: boolean;
   submitLabel?: string;
   loadingLabel?: string;
   linkHref?: string;
@@ -32,6 +34,7 @@ const props = withDefaults(defineProps<{
 });
 
 const emit = defineEmits<{
+  retry: [];
   submit: [payload: { username: string; password: string; password2: string }];
 }>();
 
@@ -42,7 +45,7 @@ const showPassword = ref(false);
 const showPassword2 = ref(false);
 
 function submit(): void {
-  if (props.loading) return;
+  if (props.loading || props.initializing || props.retrySession) return;
   emit('submit', { username: username.value, password: password.value, password2: password2.value });
 }
 </script>
@@ -70,7 +73,7 @@ function submit(): void {
               <label class="native-login-field native-login-field--password login-input">
                 <LockKeyhole class="native-login-field__icon" :size="19" aria-hidden="true" />
                 <span class="sr-only">{{ passwordLabel }}</span>
-                <input v-model="password" name="password" :type="showPassword ? 'text' : 'password'" autocomplete="current-password" :placeholder="passwordLabel" :aria-label="passwordLabel" required>
+                <input v-model="password" name="password" :type="showPassword ? 'text' : 'password'" :autocomplete="mode === 'register' ? 'new-password' : 'current-password'" :placeholder="passwordLabel" :aria-label="passwordLabel" required>
                 <button class="native-login-field__toggle" type="button" :aria-label="showPassword ? '隐藏密码' : '显示密码'" :title="showPassword ? '隐藏密码' : '显示密码'" @click="showPassword = !showPassword">
                   <EyeOff v-if="showPassword" :size="18" aria-hidden="true" /><Eye v-else :size="18" aria-hidden="true" />
                 </button>
@@ -83,7 +86,9 @@ function submit(): void {
                   <EyeOff v-if="showPassword2" :size="18" aria-hidden="true" /><Eye v-else :size="18" aria-hidden="true" />
                 </button>
               </label>
-              <UiButton class="login-submit" type="submit" :loading="loading" :disabled="loading" block>
+              <UiButton v-if="initializing" class="login-submit" disabled block aria-busy="true">正在连接…</UiButton>
+              <UiButton v-else-if="retrySession" class="login-submit" type="button" block @click="emit('retry')">重新连接</UiButton>
+              <UiButton v-else class="login-submit" type="submit" :loading="loading" :disabled="loading" block>
                 <UserPlus v-if="!loading && mode === 'register'" :size="17" aria-hidden="true" /><LogIn v-else-if="!loading" :size="17" aria-hidden="true" />
                 {{ loading ? loadingLabel : submitLabel }}
               </UiButton>

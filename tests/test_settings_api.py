@@ -66,6 +66,38 @@ class SettingsApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         return self.client.get("/api/v1/auth/csrf").json()["data"]["csrf_token"]
 
+    def test_moviepilot_connection_checks_submitted_credentials_without_search(self):
+        import httpx
+        from app.moviepilot import _TOKEN_CACHE
+
+        payload = {
+            "csrf_token": self._login(),
+            "moviepilot_url": "https://mp.test/api/v1/",
+            "moviepilot_username": "tester",
+            "moviepilot_password": "new-password",
+        }
+        cache = {("https://mp.test/api/v1", "tester"): ("portal-token", float("inf"))}
+        with patch.dict(_TOKEN_CACHE, cache, clear=True), patch.object(
+            httpx.AsyncClient, "request", new_callable=AsyncMock
+        ) as request:
+            request.side_effect = [
+                httpx.Response(401, headers={"X-MFA-Required": "true"}),
+                httpx.Response(200, json={"access_token": "test-token"}),
+            ]
+            url = "/api/v1/settings/moviepilot/test"
+            failed = self.client.post(url, json=payload)
+            self.assertEqual(failed.status_code, 400)
+            self.assertIn("二次验证", failed.json()["error"])
+            success = self.client.post(url, json=payload)
+            self.assertEqual(success.status_code, 200)
+            self.assertIn("登录验证成功", success.json()["data"]["message"])
+            self.assertNotIn("test-token", success.text)
+            self.assertEqual(request.await_count, 2)
+            for call in request.await_args_list:
+                self.assertEqual(call.args, ("POST", "https://mp.test/api/v1/login/access-token"))
+                self.assertEqual(call.kwargs["data"], {"username": "tester", "password": "new-password"})
+            self.assertEqual(_TOKEN_CACHE, cache)
+
     def test_requires_admin_session(self):
         response = self.client.get("/api/v1/settings")
         self.assertEqual(response.status_code, 401)

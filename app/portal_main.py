@@ -14,7 +14,7 @@ from pathlib import Path
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 
@@ -76,30 +76,6 @@ async def portal_exception_handler(_request: Request, exc: HTTPException):
 @app.get("/healthz", include_in_schema=False)
 async def healthz() -> dict[str, str]:
     return {"status": "ok"}
-
-
-@app.get("/manifest.webmanifest", include_in_schema=False)
-async def manifest() -> JSONResponse:
-    return JSONResponse(
-        {
-            "name": "Emby Apex 用户中心",
-            "short_name": "Apex 用户中心",
-            "start_url": "/account",
-            "scope": "/",
-            "display": "standalone",
-            "background_color": "#0d0f14",
-            "theme_color": "#0d0f14",
-            "icons": [
-                {"src": "/static/logoicon.png", "sizes": "100x100", "type": "image/png"},
-                {"src": "/static/brand-logo.png", "sizes": "1280x1280", "type": "image/png"},
-            ],
-        }
-    )
-
-
-@app.get("/sw.js", include_in_schema=False)
-async def service_worker() -> FileResponse:
-    return FileResponse(Path(__file__).parent / "static" / "sw.js", media_type="application/javascript")
 
 
 @app.get("/", include_in_schema=False)

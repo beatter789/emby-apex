@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 
@@ -53,30 +53,6 @@ app.include_router(webhook_router)
 @app.get("/healthz", include_in_schema=False)
 async def healthz() -> dict[str, str]:
     return {"status": "ok"}
-
-
-@app.get("/manifest.webmanifest", include_in_schema=False)
-async def manifest() -> JSONResponse:
-    return JSONResponse(
-        {
-            "name": "Emby Apex",
-            "short_name": "Emby Apex",
-            "start_url": "/dashboard",
-            "scope": "/",
-            "display": "standalone",
-            "background_color": "#0b0912",
-            "theme_color": "#0b0912",
-            "icons": [
-                {"src": "/static/logoicon.png", "sizes": "100x100", "type": "image/png"},
-                {"src": "/static/brand-logo.png", "sizes": "1280x1280", "type": "image/png"},
-            ],
-        }
-    )
-
-
-@app.get("/sw.js", include_in_schema=False)
-async def service_worker() -> FileResponse:
-    return FileResponse(Path(__file__).parent / "static" / "sw.js", media_type="application/javascript")
 
 
 @app.get("/", include_in_schema=False)

@@ -45,6 +45,32 @@ def _safe_message(value: object, *secrets: str | None) -> str:
             message = message.replace(candidate, "[REDACTED]")
     return message
 
+def _login_error(response: httpx.Response) -> str:
+    status = response.status_code
+    if status == 401 and response.headers.get("X-MFA-Required", "").strip().lower() == "true":
+        return "MoviePilot 账号需要二次验证（HTTP 401），Apex 暂不支持提交验证码"
+    if status == 429:
+        retry_after = response.headers.get("Retry-After", "").strip()
+        wait = "请稍后重试"
+        if retry_after.isascii() and retry_after.isdecimal() and len(retry_after) <= 10:
+            wait = f"请在 {int(retry_after)} 秒后重试"
+        return f"MoviePilot 登录尝试过于频繁（HTTP 429），{wait}"
+
+    if status in {301, 302, 303, 307, 308}:
+        hint = "登录地址发生重定向，请检查 MoviePilot 地址和反向代理"
+    elif status == 401:
+        hint = "认证未通过，请检查 MoviePilot 用户名和密码"
+    elif status == 403:
+        hint = "访问被拒绝，请检查 MoviePilot 或反向代理的访问权限"
+    elif status in {404, 405}:
+        hint = "登录接口不可用，请检查 MoviePilot 地址和反向代理路径"
+    elif status >= 500:
+        hint = "请检查 MoviePilot 服务和反向代理状态"
+    else:
+        return f"MoviePilot 登录失败（HTTP {status}）"
+    return f"MoviePilot 登录失败（HTTP {status}）：{hint}"
+
+
 class MoviePilotClient:
     def __init__(self, *, timeout: float | None = None, url: str | None = None, username: str | None = None, password: str | None = None):
         runtime = settings_store.current()
@@ -72,33 +98,62 @@ class MoviePilotClient:
     async def __aexit__(self, *_):
         if self._client: await self._client.aclose()
 
-    async def _login(self) -> None:
+    async def _fetch_token(self) -> str:
         assert self._client
         try:
-            response = await self._client.post(f"{self.base}/login/access-token", data={"username": self.username, "password": self.password})
-            response.raise_for_status(); payload = response.json()
-        except httpx.HTTPStatusError as exc:
-            raise MoviePilotError("MoviePilot 登录失败，请检查用户名和密码") from exc
-        except (httpx.HTTPError, ValueError) as exc:
-            raise MoviePilotError("MoviePilot 登录失败") from exc
+            response = await self._client.post(
+                f"{self.base}/login/access-token",
+                data={"username": self.username, "password": self.password},
+            )
+        except httpx.TimeoutException as exc:
+            raise MoviePilotError("MoviePilot 登录超时，请检查网络和服务状态") from exc
+        except httpx.InvalidURL as exc:
+            raise MoviePilotError("MoviePilot 地址无效") from exc
+        except httpx.HTTPError as exc:
+            raise MoviePilotError("无法连接 MoviePilot，请检查服务地址、网络和证书") from exc
+
+        if not response.is_success:
+            raise MoviePilotError(_login_error(response))
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise MoviePilotError("MoviePilot 登录未返回 JSON，请检查服务地址和反向代理") from exc
         token = payload.get("access_token") if isinstance(payload, dict) else None
-        if not token: raise MoviePilotError("MoviePilot 登录响应无效")
-        self._token = str(token); _TOKEN_CACHE[(self.base, self.username)] = (self._token, time.monotonic() + 300); register_sensitive_values(self._token)
+        if not isinstance(token, str) or not token.strip():
+            raise MoviePilotError("MoviePilot 登录响应无效，未收到有效的 access_token")
+        return token.strip()
+
+    async def test_connection(self) -> None:
+        """Verify submitted settings without using or replacing the portal's cached token."""
+        await self._fetch_token()
+
+    async def _login(self) -> None:
+        self._token = await self._fetch_token()
+        _TOKEN_CACHE[(self.base, self.username)] = (self._token, time.monotonic() + 300)
+        register_sensitive_values(self._token)
 
     async def _request(self, method: str, path: str, **kwargs) -> Any:
         assert self._client
+        extra_headers = kwargs.pop("headers", {}) or {}
         for attempt in range(2):
             if not self._token:
                 async with self._login_lock:
-                    if not self._token: await self._login()
-            headers = dict(kwargs.pop("headers", {}) or {})
-            headers["Authorization"] = f"Bearer {self._token}"
+                    if not self._token:
+                        await self._login()
+            token = self._token
+            headers = {**extra_headers, "Authorization": f"Bearer {token}"}
             try:
                 response = await self._client.request(method, f"{self.base}/{path.lstrip('/')}", headers=headers, **kwargs)
                 if response.status_code == 401:
-                    self._token = None
-                    _TOKEN_CACHE.pop((self.base, self.username), None)
-                    if attempt == 0: continue
+                    # A slower lookup may fail after another one has already refreshed.
+                    if self._token == token:
+                        self._token = None
+                    key = (self.base, self.username)
+                    cached = _TOKEN_CACHE.get(key)
+                    if cached and cached[0] == token:
+                        _TOKEN_CACHE.pop(key, None)
+                    if attempt == 0:
+                        continue
                 response.raise_for_status()
                 return _unwrap(response.json())
             except MoviePilotError as exc:

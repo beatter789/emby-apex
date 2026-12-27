@@ -11,10 +11,22 @@ const csrfToken = ref('');
 const error = ref('');
 const loading = ref(false);
 
-onMounted(async () => {
+const initializing = ref(true);
+async function connect(): Promise<void> {
+  initializing.value = true;
+  error.value = '';
+  try {
+    csrfToken.value = (await getApi<{ csrf_token: string }>('/auth/csrf')).data?.csrf_token || '';
+  } catch {
+    csrfToken.value = '';
+  } finally {
+    if (!csrfToken.value) error.value = '暂时无法建立安全会话，请检查网络后重新连接。';
+    initializing.value = false;
+  }
+}
+onMounted(() => {
   document.title = `${props.mode === 'register' ? '注册' : '登录'} · Emby Apex`;
-  try { csrfToken.value = (await getApi<{ csrf_token: string }>('/auth/csrf')).data?.csrf_token || ''; }
-  catch { error.value = '无法建立安全会话，请刷新页面重试。'; }
+  void connect();
 });
 async function submit(credentials: { username: string; password: string; password2: string }): Promise<void> {
   if (loading.value) return;
@@ -44,6 +56,9 @@ async function submit(credentials: { username: string; password: string; passwor
     :link-label="props.mode === 'register' ? '已有账户，去登录' : '没有账户，去注册'"
     :error="error"
     :loading="loading"
+    :initializing="initializing"
+    :retry-session="!initializing && !csrfToken"
+    @retry="connect"
     @submit="submit"
   />
 </template>

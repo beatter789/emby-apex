@@ -1,5 +1,7 @@
+import json
 import os
 import re
+import struct
 import unittest
 from pathlib import Path
 
@@ -38,17 +40,39 @@ class ApexNamingTests(unittest.TestCase):
         self.assertTrue((root / "frontend/src/portal/index.html").exists())
         self.assertTrue((root / "app/static/frontend/admin.html").exists())
         self.assertTrue((root / "app/static/frontend/portal.html").exists())
-        sw = (root / "app/static/sw.js").read_text(encoding="utf-8")
-        self.assertIn("emby-apex-ui-v12", sw)
-        self.assertIn("mount-DSRKV7aU.js", sw)
-        self.assertIn("assets/mount.css", sw)
-        self.assertNotIn("format-BtXiRr21.js", sw)
-        self.assertIn("isApi", sw)
-        self.assertIn("isHtml", sw)
-        self.assertIn("if (isApi || isHtml) return;", sw)
-        admin_html = (root / "app/static/frontend/admin.html").read_text(encoding="utf-8")
-        for chunk in re.findall(r"/static/frontend/chunks/[^\"']+\.js", admin_html):
-            self.assertIn(chunk, sw)
+
+    def test_pwa_precaches_only_current_listener_assets(self):
+        from fastapi.testclient import TestClient
+        from app.main import app as admin_app
+        from app.portal_main import app as portal_app
+
+        for scope, app, start in (("admin", admin_app, "/dashboard"), ("portal", portal_app, "/account")):
+            with self.subTest(scope=scope):
+                client = TestClient(app)
+                manifest = client.get("/manifest.webmanifest").json()
+                self.assertEqual(manifest["start_url"], start)
+                self.assertEqual({icon["sizes"] for icon in manifest["icons"]}, {"192x192", "512x512"})
+                for icon in manifest["icons"]:
+                    image = client.get(icon["src"]).content
+                    self.assertEqual(image[:8], b"\x89PNG\r\n\x1a\n")
+                    self.assertEqual("%dx%d" % struct.unpack(">II", image[16:24]), icon["sizes"])
+                entry = client.get(start)
+                self.assertEqual(entry.headers["cache-control"], "no-store")
+                self.assertIn(manifest["theme_color"], entry.text)
+                self.assertNotIn("user-scalable=no", entry.text)
+                worker = client.get("/sw.js")
+                self.assertEqual(worker.headers["cache-control"], "no-cache")
+                config = json.loads(worker.text.splitlines()[0].removeprefix("const APEX_PWA = ").rstrip(";"))
+                self.assertEqual(config["scope"], scope)
+                assets = set(config["assets"])
+                expected = set(re.findall(r'(?:src|href)="(/static/[^" ]+)"', entry.text))
+                self.assertEqual(assets, expected | {"/static/brand-logo.png"})
+                self.assertIn(f"/static/frontend/{scope}.js", assets)
+                self.assertEqual("/static/frontend/portal.js" in assets, scope == "portal")
+                self.assertEqual("/static/frontend/admin.js" in assets, scope == "admin")
+                for url in assets:
+                    self.assertTrue(url.endswith((".js", ".css", ".png")))
+                    self.assertEqual(client.get(url).status_code, 200)
 
     def test_admin_frontend_wecom_menu_and_mobile_row_actions(self):
         root = Path(__file__).resolve().parents[1]

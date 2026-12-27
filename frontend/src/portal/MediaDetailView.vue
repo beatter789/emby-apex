@@ -1,91 +1,50 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref } from 'vue';
 import {
   Calendar,
   ChevronDown,
   ChevronUp,
   Heart,
+  LoaderCircle,
   Star,
   X,
 } from 'lucide-vue-next';
 
-// Credit Person type matching RequestApp.vue
-type CreditPerson = {
-  id?: number | null;
-  name: string;
-  character?: string | null;
-  profile_url?: string | null;
-};
+import { ApiError, getApi } from '../shared/api';
+import type { Episode, MediaItem } from './RequestApp.vue';
 
-// Props
-interface MediaDetailProps {
-  mediaItem: {
-    id?: number;
-    tmdb_id: number;
-    media_source?: string;
-    media_id?: string;
-    media_type: 'movie' | 'tv';
-    title: string;
-    original_title?: string | null;
-    year?: number | null;
-    overview?: string | null;
-    poster_url?: string | null;
-    backdrop_url?: string | null;
-    status?: string | null;
-    release_date?: string | null;
-    tagline?: string | null;
-    rating?: number | null;
-    runtime_minutes?: number | null;
-    genres?: string[];
-    directors?: CreditPerson[];
-    producers?: CreditPerson[];
-    cast?: CreditPerson[];
-    seasons?: number | null;
-    episodes?: number | null;
-    imdb_id?: string | null;
-    tvdb_id?: string | number | null;
-    library_state?: string;
-    moviepilot_subscribe_state?: string;
-    season_numbers?: number[];
-    season_info?: Array<{
-      season_number?: number;
-      name?: string;
-      episode_count?: number;
-      overview?: string;
-      air_date?: string;
-      poster_path?: string;
-      status?: string;
-    }>;
-    episodes_info?: Record<string, Array<{
-      episode_number?: number;
-      name?: string;
-      overview?: string;
-      air_date?: string;
-    }>> | Array<Record<string, any>>;
-    detail_snapshot?: Record<string, any>;
-  };
-  onClose?: () => void;
-  onSubscribe?: (seasons?: number[]) => void;
-}
-
-const props = defineProps<MediaDetailProps>();
+const props = defineProps<{
+  mediaItem: MediaItem;
+  requestId?: number;
+  requestedSeasons?: number[];
+  requestState: string;
+  loading: boolean;
+  loadError: string;
+  submitting: boolean;
+  disabled: boolean;
+  error: string;
+  notice: string;
+  loginExpired: boolean;
+}>();
+const note = defineModel<string>('note');
 const emit = defineEmits<{
   close: [];
-  subscribe: [seasons?: number[]];
-  'subscribe-season': [season: number];
+  retry: [];
+  subscribe: [seasons: number[]];
 }>();
 
-// State
-const selectedSeasons = ref<number[]>([]);
-const expandedSeasons = ref<number[]>([]);
+const expandedSeasons = ref(new Set<number>());
+const seasonRequests = ref(new Map<number, AbortController>());
+const seasonErrors = ref<Record<number, string>>({});
+const loadedEpisodes = ref<Record<number, Episode[]>>({});
 
 // Computed
-const posterUrl = computed(() => props.mediaItem.poster_url || '/static/logoicon.png');
+const posterUrl = computed(() => props.mediaItem.poster_local_url || props.mediaItem.poster_url || '/static/logoicon.png');
 const backdropUrl = computed(() => props.mediaItem.backdrop_url);
 
 // Snapshot fields are preserved verbatim when available so the detail page
 // reflects the data captured at request time (including language and studios).
-const snapshot = computed(() => props.mediaItem.detail_snapshot || {});
+const snapshot = computed(() => props.mediaItem.detail_snapshot || props.mediaItem);
 const originalLanguage = computed(() => String((snapshot.value as any).original_language || (snapshot.value as any).originalLanguage || '—'));
 const originCountries = computed(() => {
   const value = (snapshot.value as any).origin_country || (snapshot.value as any).origin_countries || (snapshot.value as any).production_countries;
@@ -119,95 +78,95 @@ const formatRuntime = computed(() => {
   return hours > 0 ? `${hours} 小时 ${mins} 分钟` : `${mins} 分钟`;
 });
 
-const seasonsList = computed(() => {
-  const info = props.mediaItem.season_info;
-  if (!Array.isArray(info)) return [];
-  return info
-    .map(s => ({
-      number: s.season_number ?? 0,
-      name: s.name || `第 ${s.season_number} 季`,
-      episodeCount: s.episode_count || 0,
-      overview: s.overview,
-      airDate: s.air_date,
-      posterPath: s.poster_path,
-      status: s.status || 'missing',
-    }))
-    .filter(s => s.number >= 0)
-    .sort((a, b) => a.number - b.number);
+const cachedEpisodes = computed(() => {
+  const info = props.mediaItem.episodes_info;
+  if (!Array.isArray(info)) return info || {};
+  const groups: Record<number, Episode[]> = {};
+  for (const episode of info) {
+    const season = Number(episode?.season_number ?? episode?.season ?? 1);
+    (groups[season] ??= []).push(episode);
+  }
+  return groups;
 });
 
-const isSubscribed = computed(() => props.mediaItem.moviepilot_subscribe_state === 'R');
-const subscribedSeasons = computed(() => new Set((props.mediaItem.season_numbers || []).map(Number)));
+const seasonsList = computed(() => {
+  const info = props.mediaItem.season_info;
+  if (Array.isArray(info) && info.length) {
+    return info.map((s, i) => ({
+      number: Number(s.season_number ?? i + 1),
+      name: s.name || `第 ${s.season_number ?? i + 1} 季`,
+      episodeCount: s.episode_count || 0,
+      overview: s.overview,
+      status: s.status,
+    })).filter(s => Number.isInteger(s.number) && s.number >= 0).sort((a, b) => a.number - b.number);
+  }
+  // Legacy snapshots sometimes have only a count or an episode mapping.
+  const numbers = new Set(Object.keys(cachedEpisodes.value).map(Number));
+  const count = Math.min(Number(props.mediaItem.seasons) || 0, 500);
+  for (let n = 1; n <= count; n++) numbers.add(n);
+  return [...numbers].filter(n => Number.isInteger(n) && n >= 0).sort((a, b) => a - b).map(number => ({
+    number, name: `第 ${number} 季`, episodeCount: cachedEpisodes.value[number]?.length || 0,
+    overview: undefined, status: undefined,
+  }));
+});
 
-// Methods
-function toggleSeason(seasonNumber: number) {
-  const index = expandedSeasons.value.indexOf(seasonNumber);
-  if (index > -1) {
-    expandedSeasons.value.splice(index, 1);
-  } else {
-    expandedSeasons.value.push(seasonNumber);
+const inLibrary = computed(() => props.requestState === 'library');
+const isSubscribed = computed(() => props.requestState === 'pending' || props.mediaItem.moviepilot_subscribe_state === 'R');
+const subscribedSeasons = computed(() => new Set((props.requestedSeasons || []).map(Number)));
+
+function toggleSeason(season: number): void {
+  if (expandedSeasons.value.delete(season)) {
+    seasonRequests.value.get(season)?.abort();
+    seasonRequests.value.delete(season);
+    return;
+  }
+  expandedSeasons.value.add(season);
+  void loadSeason(season);
+}
+
+function getEpisodes(season: number): Episode[] {
+  const cached = cachedEpisodes.value[season];
+  return loadedEpisodes.value[season] ?? (Array.isArray(cached) ? cached : []);
+}
+
+async function loadSeason(season: number): Promise<void> {
+  if (seasonRequests.value.has(season) || loadedEpisodes.value[season]) return;
+  delete seasonErrors.value[season];
+  const cached = getEpisodes(season);
+  if (cached.length && cached.every(row => String(row?.name || row?.title || '').trim())) return;
+  const tmdbId = Number(props.mediaItem.tmdb_id);
+  if (!props.requestId && !(tmdbId > 0)) return;
+  const path = props.requestId ? `/requests/${props.requestId}` : `/requests/tmdb/tv/${tmdbId}`;
+  const controller = new AbortController();
+  seasonRequests.value.set(season, controller);
+  try {
+    const { data } = await getApi<Episode[]>(`${path}/season/${season}`, controller.signal);
+    if (!controller.signal.aborted) loadedEpisodes.value[season] = data?.length ? data : cached;
+  } catch (error) {
+    if (controller.signal.aborted) return;
+    seasonErrors.value[season] = error instanceof ApiError && error.status === 401
+      ? '登录已失效，请重新登录。' : '剧集加载失败。';
+  } finally {
+    if (!controller.signal.aborted) seasonRequests.value.delete(season);
   }
 }
 
-function handleSeasonSelect(seasonNumber: number) {
-  const index = selectedSeasons.value.indexOf(seasonNumber);
-  if (index > -1) {
-    selectedSeasons.value.splice(index, 1);
-  } else {
-    selectedSeasons.value.push(seasonNumber);
-  }
-}
-
-function handleSeasonSubscribe(seasonNumber: number) {
-  if (subscribedSeasons.value.has(seasonNumber)) return;
-  emit('subscribe-season', seasonNumber);
-}
-
-function handleSubscribe() {
-  if (props.mediaItem.media_type === 'tv' && selectedSeasons.value.length > 0) {
-    emit('subscribe', selectedSeasons.value);
-  } else {
-    emit('subscribe');
-  }
-}
-
-function handleClose() {
-  emit('close');
-}
-
-function getEpisodes(seasonNumber: number) {
-  const eps = props.mediaItem.episodes_info;
-  if (!eps || typeof eps !== 'object') return [];
-
-  // Type narrowing: check if it's a Record (not an Array)
-  if (Array.isArray(eps)) {
-    // If it's an array, filter by season_number
-    return eps.filter((ep: any) => Number(ep?.season_number ?? ep?.season ?? 1) === seasonNumber);
-  }
-
-  // It's a Record<string, Array<...>>
-  const list = eps[String(seasonNumber)];
-  return Array.isArray(list) ? list : [];
-}
+onBeforeUnmount(() => {
+  for (const controller of seasonRequests.value.values()) controller.abort();
+});
 
 function getSeasonStatusColor(status?: string) {
   if (status === 'in_library') return '#22c55e';
   if (status === 'partial') return '#f59e0b';
-  return '#ef4444';
+  return status === 'missing' ? '#ef4444' : '#6b7280';
 }
 
 function getSeasonStatusText(status?: string) {
   if (status === 'in_library') return '已入库';
   if (status === 'partial') return '部分缺失';
-  return '缺失';
+  return status === 'missing' ? '缺失' : '未知';
 }
 
-// Initialize selected seasons for TV shows
-watch(() => props.mediaItem, (item) => {
-  if (item.media_type === 'tv' && seasonsList.value.length > 0) {
-    selectedSeasons.value = seasonsList.value.map(s => s.number);
-  }
-}, { immediate: true });
 </script>
 
 <template>
@@ -221,7 +180,7 @@ watch(() => props.mediaItem, (item) => {
     <div class="mp-detail-container">
       <!-- Header -->
       <header class="mp-detail-header">
-        <button class="mp-icon-btn" @click="handleClose" aria-label="关闭">
+        <button class="mp-icon-btn" type="button" autofocus @click="emit('close')" aria-label="关闭">
           <X :size="20" />
         </button>
       </header>
@@ -255,13 +214,29 @@ watch(() => props.mediaItem, (item) => {
             <span v-if="mediaItem.genres && mediaItem.genres.length">{{ mediaItem.genres.slice(0, 3).join('、') }}</span>
           </div>
 
-          <!-- MoviePilot exposes a single subscribe action on the detail page. -->
+          <label v-if="!inLibrary && !isSubscribed" class="mp-note">
+            备注（可选）
+            <input v-model="note" maxlength="1000" :disabled="submitting" placeholder="填写版本或其他需求">
+          </label>
           <div class="mp-detail-actions">
-            <button class="mp-action-btn mp-action-btn-warning" @click="handleSubscribe">
-              <Heart :size="18" :fill="isSubscribed ? 'currentColor' : 'none'" />
-              {{ isSubscribed ? '已订阅' : '订阅' }}
+            <button
+              class="mp-action-btn mp-action-btn-warning" type="button"
+              :disabled="disabled || submitting || isSubscribed || inLibrary"
+              @click="emit('subscribe', mediaItem.media_type === 'tv' ? seasonsList.map(s => s.number) : [])"
+            >
+              <LoaderCircle v-if="submitting" class="spin" :size="18" />
+              <Heart v-else :size="18" :fill="isSubscribed ? 'currentColor' : 'none'" />
+              {{ submitting ? '提交中…' : inLibrary ? '已入库' : isSubscribed ? '已求片' : '订阅' }}
             </button>
           </div>
+          <div v-if="loading" role="status" class="mp-feedback"><LoaderCircle class="spin" :size="16" />正在加载详情…</div>
+          <div v-else-if="loadError" role="alert" class="mp-feedback mp-warning">
+            {{ loadError }}
+            <button v-if="!loginExpired" type="button" class="secondary sm" @click="emit('retry')">重试</button>
+          </div>
+          <div v-if="error" role="alert" class="mp-feedback mp-warning">{{ error }}</div>
+          <a v-if="loginExpired" href="/login" class="button-link">重新登录</a>
+          <div v-if="notice" role="status" class="mp-feedback">{{ notice }}</div>
         </div>
 
         <!-- Info Panel -->
@@ -285,7 +260,7 @@ watch(() => props.mediaItem, (item) => {
 
           <div class="mp-info-row">
             <span class="mp-info-label">状态</span>
-            <span class="mp-info-value">{{ mediaItem.status || 'Returning Series' }}</span>
+            <span class="mp-info-value">{{ inLibrary ? '已入库' : isSubscribed ? '已求片' : mediaItem.status || '—' }}</span>
           </div>
 
           <div class="mp-info-row">
@@ -319,7 +294,7 @@ watch(() => props.mediaItem, (item) => {
       <div class="mp-detail-content">
         <!-- Overview -->
         <section class="mp-detail-section">
-          <h2 class="mp-section-title">血与火</h2>
+          <h2 v-if="mediaItem.tagline" class="mp-section-title">{{ mediaItem.tagline }}</h2>
           <h3 class="mp-section-heading">简介</h3>
           <p class="mp-detail-overview">
             {{ mediaItem.overview || '暂无简介' }}
@@ -328,7 +303,7 @@ watch(() => props.mediaItem, (item) => {
 
         <!-- Producer -->
         <section v-if="mediaItem.producers && mediaItem.producers.length" class="mp-detail-section">
-          <h3 class="mp-section-heading">Producer</h3>
+          <h3 class="mp-section-heading">制片人</h3>
           <div class="mp-producer-list">
             <span v-for="producer in mediaItem.producers.slice(0, 2)" :key="producer.id || producer.name">
               {{ producer.name }}
@@ -363,9 +338,9 @@ watch(() => props.mediaItem, (item) => {
                 </div>
                 <div class="mp-season-info">
                   <h4 class="mp-season-title">{{ season.name }}</h4>
-                  <p class="mp-season-episodes">{{ season.episodeCount }} 集</p>
+                  <p class="mp-season-episodes">{{ season.episodeCount || getEpisodes(season.number).length || '—' }} 集</p>
                 </div>
-                <span class="mp-season-status" :style="{ backgroundColor: getSeasonStatusColor(season.status) }">
+                <span v-if="season.status" class="mp-season-status" :style="{ backgroundColor: getSeasonStatusColor(season.status) }">
                   {{ getSeasonStatusText(season.status) }}
                 </span>
                 <button
@@ -373,27 +348,34 @@ watch(() => props.mediaItem, (item) => {
                   type="button"
                   :aria-label="`${season.name}订阅`"
                   :title="`${season.name}订阅`"
-                  :disabled="subscribedSeasons.has(season.number)"
-                  @click.stop="handleSeasonSubscribe(season.number)"
+                  :disabled="disabled || submitting || inLibrary || subscribedSeasons.has(season.number)"
+                  @click.stop="emit('subscribe', [season.number])"
                 >
                   <Heart :size="20" :fill="subscribedSeasons.has(season.number) ? 'currentColor' : 'none'" />
                 </button>
-                <button class="mp-season-toggle" @click="toggleSeason(season.number)">
-                  <ChevronDown v-if="!expandedSeasons.includes(season.number)" :size="20" />
+                <button class="mp-season-toggle" type="button" :aria-expanded="expandedSeasons.has(season.number)" :aria-label="`${season.name}剧集`" @click="toggleSeason(season.number)">
+                  <ChevronDown v-if="!expandedSeasons.has(season.number)" :size="20" />
                   <ChevronUp v-else :size="20" />
                 </button>
               </div>
 
-              <div v-if="expandedSeasons.includes(season.number)" class="mp-season-body">
+              <div v-if="expandedSeasons.has(season.number)" class="mp-season-body">
                 <p v-if="season.overview" class="mp-season-overview">{{ season.overview }}</p>
+                <div v-if="seasonRequests.has(season.number)" class="mp-feedback" role="status">
+                  <LoaderCircle class="spin" :size="16" />正在加载剧集…
+                </div>
+                <div v-else-if="seasonErrors[season.number]" class="mp-feedback mp-warning" role="alert">
+                  {{ seasonErrors[season.number] }}
+                  <button class="secondary sm" type="button" @click="loadSeason(season.number)">重试</button>
+                </div>
                 <div v-if="getEpisodes(season.number).length" class="mp-episodes-list">
                   <div v-for="(episode, idx) in getEpisodes(season.number)" :key="idx" class="mp-episode-item">
-                    <strong>{{ episode.episode_number || idx + 1 }} - {{ episode.name || '未命名' }}</strong>
-                    <time v-if="episode.air_date">{{ episode.air_date }}</time>
-                    <p v-if="episode.overview">{{ episode.overview }}</p>
+                    <strong>{{ episode?.episode_number || idx + 1 }} - {{ episode?.name || episode?.title || '未命名' }}</strong>
+                    <time v-if="episode?.air_date">{{ episode.air_date }}</time>
+                    <p v-if="episode?.overview">{{ episode.overview }}</p>
                   </div>
                 </div>
-                <p v-else class="mp-no-episodes">暂无集信息</p>
+                <p v-else-if="!seasonRequests.has(season.number) && !seasonErrors[season.number]" class="mp-no-episodes">暂无集信息</p>
               </div>
             </article>
           </div>
@@ -403,14 +385,13 @@ watch(() => props.mediaItem, (item) => {
         <section v-if="mediaItem.cast && mediaItem.cast.length" class="mp-detail-section">
           <h3 class="mp-section-heading">
             演员阵容
-            <a href="#" class="mp-section-more">更多 →</a>
           </h3>
           <div class="mp-cast-grid">
             <div v-for="person in mediaItem.cast.slice(0, 12)" :key="person.id || person.name" class="mp-cast-person">
               <img
                 :src="person.profile_url || '/static/logoicon.png'"
                 :alt="person.name"
-                class="mp-cast-avatar"
+                class="mp-cast-avatar" loading="lazy" decoding="async"
               >
               <div class="mp-cast-info">
                 <p class="mp-cast-name">{{ person.name }}</p>
@@ -425,11 +406,29 @@ watch(() => props.mediaItem, (item) => {
 </template>
 
 <style scoped>
+.mp-note {
+  display: grid;
+  gap: 0.4rem;
+  font-size: 0.875rem;
+}
+
+.mp-feedback {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0.5rem 0;
+  font-size: 0.9rem;
+}
+
+.mp-warning { color: #fbbf24; }
+.mp-action-btn:disabled, .mp-season-fav:disabled { cursor: default; opacity: .7; }
+
 .mp-detail-modal {
   position: absolute;
   inset: 0;
   z-index: 9999;
   overflow-y: auto;
+  overscroll-behavior: contain;
   background: #0f1117;
   color: #e5e7eb;
 }
@@ -469,7 +468,7 @@ watch(() => props.mediaItem, (item) => {
 .mp-detail-header {
   display: flex;
   justify-content: flex-end;
-  padding: 1.5rem 0;
+  padding: max(1.5rem, env(safe-area-inset-top)) 0;
 }
 
 .mp-icon-btn {
@@ -932,6 +931,14 @@ watch(() => props.mediaItem, (item) => {
   font-size: 0.8rem;
   color: #9ca3af;
   margin: 0;
+}
+
+@media (max-width: 600px) {
+  .mp-detail-container { padding: 0 1rem 2rem; }
+  .mp-season-header { padding: .75rem; gap: .4rem; }
+  .mp-season-poster { display: none; }
+  .mp-season-info { min-width: 0; overflow-wrap: anywhere; }
+  .mp-detail-meta { flex-wrap: wrap; }
 }
 
 @media (max-width: 1024px) {

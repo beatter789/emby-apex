@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app import services  # noqa: E402
 from app.db import SessionLocal, engine, init_db  # noqa: E402
-from app.models import ManagedUser, MediaRequest, Server, utcnow  # noqa: E402
+from app.models import ManagedUser, MediaRequest, MediaRequestSummary, Server, utcnow  # noqa: E402
 from sqlalchemy import select  # noqa: E402
 from app.portal_main import app  # noqa: E402
 from app.security import hash_password  # noqa: E402
@@ -391,6 +391,95 @@ class PortalRequestsApiTests(unittest.TestCase):
         self.assertEqual(first.json()["data"]["title"], "旧记录电影")
         self.assertEqual(second.json()["data"]["title"], "旧记录电影")
         self.assertEqual(upstream.await_count, 1)
+
+    def test_compact_cards_keep_history_ids_and_lazy_seasons_survive_retry(self):
+        self._login_session()
+        special = {"season_number": 0, "episode_number": 1, "name": "特别篇"}
+        snapshot = {
+            "title": "快照剧名",
+            "episodes_info": [special, {"season_number": 1, "episode_number": 2}],
+            "season_info": [{"season_number": 0}, {"season_number": 1}],
+            "episode_group": "original",
+        }
+
+        async def make_summary():
+            async with SessionLocal() as db:
+                user = await db.get(ManagedUser, self.user_id)
+                row = MediaRequestSummary(
+                    server_id=user.server_id, tmdb_id=999, media_type="tv", title="旧剧名",
+                    status="in_library", processed_at=utcnow(), detail_snapshot=json.dumps(snapshot),
+                )
+                db.add(row)
+                await db.commit()
+                return -row.id
+
+        row_id = asyncio.run(make_summary())
+        cards = self.client.get("/api/v1/requests?compact=true")
+        self.assertNotIn("这是其他用户的私密备注", cards.text)
+        self.assertNotIn("其他服务器记录", cards.text)
+        card = next(item for item in cards.json()["data"]["in_library"] if item["id"] == row_id)
+        self.assertEqual(card["title"], snapshot["title"])
+        self.assertNotIn("episodes_info", card)
+        self.assertNotIn("season_info", card)
+        url = f"/api/v1/requests/{row_id}"
+        rows = [{"episode_number": 2, "name": "第二集"}]
+        with patch.object(services, "moviepilot_enabled", return_value=True), patch.object(
+            services, "MoviePilotClient"
+        ) as client:
+            episodes = client.return_value.__aenter__.return_value.season_episodes
+            episodes.side_effect = [RuntimeError("private upstream error"), rows]
+            failed = self.client.get(f"{url}/season/1")
+            self.assertEqual(failed.status_code, 502)
+            self.assertFalse(failed.json()["ok"])
+            self.assertNotIn("private upstream error", failed.text)
+            detail = self.client.get(url).json()["data"]
+            self.assertEqual(detail["episodes_info"], snapshot["episodes_info"])
+            for season, expected in [(1, rows), (1, rows), (0, [special])]:
+                self.assertEqual(self.client.get(f"{url}/season/{season}").json()["data"], expected)
+            self.assertEqual(episodes.await_count, 2)
+            episodes.assert_awaited_with(999, 1, episode_group="original")
+
+    def test_season_refresh_merges_a_concurrent_snapshot_write(self):
+        self._login_session()
+        first = [{"episode_number": 1, "name": "第一季"}]
+        second = [{"episode_number": 1, "name": "第二季"}]
+
+        async def make_tv():
+            async with SessionLocal() as db:
+                row = await db.scalar(select(MediaRequest).where(MediaRequest.tmdb_id == 101))
+                row.media_type = "tv"
+                row.detail_snapshot = json.dumps({"episodes_info": {}})
+                await db.commit()
+                return row.id
+
+        row_id = asyncio.run(make_tv())
+
+        async def fetch_with_interleaved_write(*args):
+            async with SessionLocal() as db:
+                row = await db.get(MediaRequest, row_id)
+                row.detail_snapshot = json.dumps({"episodes_info": {"2": second}})
+                await db.commit()
+            return first
+
+        url = f"/api/v1/requests/{row_id}"
+        with patch("app.api.portal_requests._season_episodes", side_effect=fetch_with_interleaved_write) as fetch:
+            self.assertEqual(self.client.get(f"{url}/season/1").json()["data"], first)
+            self.assertEqual(self.client.get(f"{url}/season/2").json()["data"], second)
+            fetch.assert_awaited_once()
+        self.assertEqual(self.client.get(url).json()["data"]["episodes_info"], {"1": first, "2": second})
+
+    def test_search_seasons_require_login_and_distinguish_empty_from_failure(self):
+        url = "/api/v1/requests/tmdb/tv/7/season/1"
+        self.assertEqual(self.client.get(url).status_code, 401)
+        self._login_session()
+        with patch.object(services, "moviepilot_enabled", return_value=False), patch.object(
+            services, "TmdbClient"
+        ) as client:
+            episodes = client.return_value.__aenter__.return_value.season_episodes
+            episodes.side_effect = [TimeoutError(), []]
+            self.assertEqual(self.client.get(url).status_code, 502)
+            self.assertEqual(self.client.get(url).json(), {"ok": True, "data": [], "error": None})
+            episodes.assert_awaited_with(7, 1)
 
     def test_add_request_season_requires_csrf_and_delegates_to_service(self):
         self._login_session()
