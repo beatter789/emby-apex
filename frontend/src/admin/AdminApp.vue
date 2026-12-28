@@ -2,13 +2,13 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   AlertCircle, ArrowLeft, Bell, Building2, CalendarClock, CheckCircle2, Clock3,
-  ChevronLeft, ChevronRight, Film, ImagePlus, LayoutDashboard, LoaderCircle, LogOut, MessageCircle, MoreHorizontal, RefreshCw,
+  ChevronLeft, ChevronRight, Film, ImagePlus, LayoutDashboard, LoaderCircle, LogOut, MessageCircle, MoreHorizontal, Pause, Play, RefreshCw,
   Save, Search, Server, Settings, ShieldCheck, Star, Trash2, Users, Upload, Webhook, WifiOff, X,
 } from 'lucide-vue-next';
 import { ApiError, deleteApi, getApi, patchApi, postApi } from '../shared/api';
-import { AppNav } from '../shared/components';
+import { AppNav, UiLoading } from '../shared/components';
 import { formatDateTime } from '../shared/format';
-import { goBack as navigateBack } from '../shared/router';
+import { goBack as navigateBack, usePaneScroll, useWorkspaceNavigation } from '../shared/router';
 
 type DashboardData = {
   summary: { servers: number; users: number; disabled: number; expiring: number; playing: number };
@@ -75,7 +75,10 @@ const adminNavGroups = [
   { label: '系统', items: [nav[1], nav[6], nav[7]] },
 ];
 
-const currentPath = ref(window.location.pathname || '/dashboard');
+const currentPath = ref(location.pathname === '/' ? '/dashboard' : location.pathname);
+const contentPane = ref<HTMLElement | null>(null);
+let settingsPage: Record<string, any> | null = null;
+let detailRequest: AbortController | undefined;
 const data = ref<DashboardData | null>(null);
 const watchDate = ref('');
 const watchTimeLoading = ref(false);
@@ -136,6 +139,10 @@ const notificationDialogNotice = ref('');
 const notificationDialogError = ref('');
 const notificationDialogBusy = ref('');
 const requestState = ref('pending');
+const userQuery = ref('');
+const userServerId = ref('');
+const userStatus = ref('all');
+const selectedUserIds = ref<number[]>([]);
 const rejectReasons = ref<Record<string, string>>({});
 const serverForm = ref({ name: '', base_url: '', api_key: '', verify_ssl: false });
 const userForm = ref({ server_id: '', username: '', password: '', ordinary_registration: true, allow_playback: true });
@@ -179,7 +186,7 @@ const cooldownUntil = ref(0);
 const cooldownRemaining = ref(0);
 let cooldownTimer: ReturnType<typeof setTimeout> | null = null;
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
-const refreshDisabled = computed(() => loading.value || refreshing.value || cooldownRemaining.value > 0 || !online.value
+const refreshDisabled = computed(() => loading.value || refreshing.value || (!error.value && cooldownRemaining.value > 0) || !online.value
   || Boolean(busy.value || settingsBusy.value || activationImageBusy.value || notificationDialogChannel.value || userDialogBusy.value));
 
 const pageTitle = computed(() => nav.find((item) => item.path === currentPath.value)?.label || '总览');
@@ -192,9 +199,84 @@ const filteredNavGroups = computed(() => {
     }))
     .filter((group) => group.items.length > 0);
 });
-const cooldownLabel = computed(() => cooldownRemaining.value > 0 ? `刷新 (${Math.ceil(cooldownRemaining.value / 1000)}s)` : '刷新');
+const cooldownLabel = computed(() => !error.value && cooldownRemaining.value > 0 ? `刷新 (${Math.ceil(cooldownRemaining.value / 1000)}s)` : '刷新');
 const maxPlays = computed(() => Math.max(1, ...(data.value?.trend || []).map((point) => point.plays)));
-const users = computed(() => pageData.value?.users || []);
+const filterKey = 'apex-admin-filters';
+try {
+  const saved = JSON.parse(sessionStorage.getItem(filterKey) || '{}');
+  if (['pending', 'in_library', 'rejected', 'all'].includes(saved.requests)) requestState.value = saved.requests;
+  if (['all', 'info', 'warning', 'error'].includes(saved.logs)) logLevel.value = saved.logs;
+  if (['all', 'enabled', 'disabled', 'playing_allowed', 'playing_blocked'].includes(saved.status)) userStatus.value = saved.status;
+  if (typeof saved.server === 'string' && /^[1-9]\d*$/.test(saved.server) && Number.isSafeInteger(Number(saved.server))) userServerId.value = saved.server;
+  if (typeof saved.query === 'string') userQuery.value = saved.query.slice(0, 128);
+} catch { /* Storage may be unavailable. */ }
+watch([requestState, logLevel, userStatus, userServerId, userQuery], ([requests, logs, status, server, query]) => {
+  try { sessionStorage.setItem(filterKey, JSON.stringify({ requests, logs, status, server, query })); } catch { /* In-memory filters still work. */ }
+});
+const searchInput = ref(userQuery.value);
+const users = computed<Record<string, any>[]>(() => pageData.value?.users || []);
+const visibleUsers = computed(() => users.value.filter(user => {
+  switch (userStatus.value) {
+    case 'enabled': return !user.is_disabled;
+    case 'disabled': return user.is_disabled;
+    case 'playing_allowed': return user.playback_enabled;
+    case 'playing_blocked': return !user.playback_enabled;
+    default: return true;
+  }
+}));
+const selectableIds = computed(() => visibleUsers.value.filter(user => !user.is_admin).map(user => user.id as number));
+const userLocked = computed(() => Boolean(busy.value || refreshing.value || userDialogBusy.value) || !online.value);
+const batchActions = { enable: '启用账号', disable: '停用账号', playback_enable: '允许播放', playback_disable: '禁止播放' };
+const batchReport = ref('');
+const batchIssues = ref<string[]>([]);
+watch(selectableIds, ids => {
+  const available = new Set(ids);
+  selectedUserIds.value = selectedUserIds.value.filter(id => available.has(id));
+});
+function resetSelection(): void {
+  selectedUserIds.value = [];
+  batchReport.value = '';
+  batchIssues.value = [];
+}
+function filterUsers(server = userServerId.value, status = userStatus.value): void {
+  if (userLocked.value) return;
+  const query = searchInput.value.trim();
+  const reload = query !== userQuery.value || server !== userServerId.value;
+  if (reload || status !== userStatus.value) resetSelection();
+  userQuery.value = searchInput.value = query;
+  userServerId.value = server;
+  userStatus.value = status;
+  if (reload) void loadResource();
+}
+async function batchUsers(action: keyof typeof batchActions): Promise<void> {
+  if (userLocked.value || searchInput.value.trim() !== userQuery.value) return;
+  const selected = new Set(selectedUserIds.value);
+  const ids = selectableIds.value.filter(id => selected.has(id));
+  if (!ids.length || !window.confirm(`确认对所选 ${ids.length} 个用户执行「${batchActions[action]}」？`)) return;
+  const names = new Map(visibleUsers.value.map(user => [user.id, `${user.username}（${user.server_name || user.id}）`]));
+  batchReport.value = '';
+  batchIssues.value = [];
+  const source = pageData.value;
+  await run('batch-users', async () => {
+    const response = await postApi<{ results: { id: number; ok: boolean; message?: string }[] }>(
+      '/users/batch', { action, user_ids: ids }, csrfToken.value,
+    );
+    if (currentPath.value !== '/users') return;
+    if (source !== pageData.value) { await loadResource(true); return; }
+    const results = response.data?.results;
+    if (!Array.isArray(results)) throw new Error('批量操作结果不完整，请刷新核实。');
+    const byId = new Map(results.map(result => [result.id, result]));
+    const remaining = ids.filter(id => byId.get(id)?.ok !== true);
+    selectedUserIds.value = remaining;
+    batchReport.value = `${batchActions[action]}：成功 ${ids.length - remaining.length} / ${ids.length}`;
+    batchIssues.value = remaining.map(id => {
+      const result = byId.get(id);
+      const reason = result?.ok === false ? result.message || '操作失败' : '结果未知，请刷新核实';
+      return `${names.get(id)}：${reason}`;
+    });
+    await loadResource(true);
+  });
+}
 const servers = computed(() => pageData.value?.servers || []);
 const requestGroups = computed<RequestGroup[]>(() => pageData.value?.requests || []);
 const history = computed(() => pageData.value?.records || []);
@@ -388,7 +470,7 @@ async function saveUserDetails(): Promise<void> {
       ...(userEdit.value.portal_password ? { password: userEdit.value.portal_password } : {}),
       note: userEdit.value.note,
     }, csrfToken.value);
-    await loadResource(true);
+    if (currentPath.value === '/users') await loadResource(true);
     userDialogNotice.value = '用户信息已保存。';
     const updated = users.value.find((item: Record<string, any>) => item.id === user.id);
     if (updated) selectedUser.value = updated;
@@ -408,7 +490,7 @@ async function deleteSelectedUser(): Promise<void> {
   try {
     await deleteApi(`/users/${user.id}`, csrfToken.value);
     userDialogOpen.value = false;
-    await loadResource(true);
+    if (currentPath.value === '/users') await loadResource(true);
   } catch (reason) {
     userDialogError.value = safeOperationError(reason, '用户删除');
   } finally {
@@ -424,15 +506,19 @@ function closeRequestDetails(): void {
   }
 }
 async function openRequestDetails(group: RequestGroup): Promise<void> {
+  detailRequest?.abort();
+  const request = detailRequest = new AbortController();
   selectedRequest.value = group;
   requestDetail.value = null;
   requestDetailBusy.value = true;
   requestDetailError.value = '';
   requestDetailNotice.value = '';
   try {
-    const response = await getApi<Record<string, any>>(`/requests/tmdb/${encodeURIComponent(String(group.media_type))}/${encodeURIComponent(String(group.tmdb_id))}`);
+    const response = await getApi<Record<string, any>>(`/requests/tmdb/${encodeURIComponent(String(group.media_type))}/${encodeURIComponent(String(group.tmdb_id))}`, request.signal);
+    if (request.signal.aborted) return;
     requestDetail.value = response.data;
   } catch (reason) {
+    if (request.signal.aborted) return;
     if (reason instanceof ApiError && reason.status === 401) {
       requestDetailError.value = sessionExpired;
     } else if (reason instanceof ApiError && reason.status === 400) {
@@ -443,7 +529,7 @@ async function openRequestDetails(group: RequestGroup): Promise<void> {
       requestDetailError.value = '作品详情加载失败，请稍后重试。';
     }
   } finally {
-    requestDetailBusy.value = false;
+    if (detailRequest === request) requestDetailBusy.value = false;
   }
 }
 function detailRuntime(detail: Record<string, any>): string {
@@ -497,27 +583,29 @@ function beginPageRequest(): AbortController {
   pageRequest = new AbortController();
   return pageRequest;
 }
-async function loadDashboard(silent = false): Promise<void> {
+async function loadDashboard(silent = false): Promise<boolean> {
   stopPolling();
   if (!canPoll()) {
     loading.value = watchTimeLoading.value = false;
-    return;
+    return false;
   }
   const request = beginPageRequest();
   if (!silent) loading.value = true;
   try {
     const query = watchDate.value ? `?date=${encodeURIComponent(watchDate.value)}` : '';
     const response = await getApi<DashboardData>(`/dashboard${query}`, request.signal);
-    if (request.signal.aborted) return;
-    if (!response.data) throw new Error('总览数据为空，请重试。');
+    if (request.signal.aborted) return false;
+    if (!response.data?.summary || !response.data.watch_time) throw new Error('总览数据不完整，请重试。');
     data.value = response.data;
     error.value = watchTimeError.value = '';
+    return true;
   } catch (reason) {
-    if (request.signal.aborted) return;
+    if (request.signal.aborted) return false;
     if (watchTimeLoading.value && !(reason instanceof ApiError && reason.status === 401)) {
       watchTimeError.value = safeOperationError(reason, '观看时长加载');
       watchDate.value = data.value?.watch_time.date || '';
     } else fail(reason, '总览加载失败，请稍后重试。');
+    return false;
   } finally {
     if (pageRequest === request) {
       pageRequest = null;
@@ -566,29 +654,57 @@ function playbackDuration(value: number | undefined): string {
   const minutes = Math.floor(seconds / 60);
   return minutes < 60 ? `${minutes} 分钟` : `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分钟`;
 }
-async function loadResource(silent = false): Promise<void> {
-  if (!silent) loading.value = true;
+async function loadResource(silent = false): Promise<boolean> {
+  if (!silent) {
+    loading.value = true;
+    // A changed filter or page must never expose rows from the previous query on failure.
+    pageData.value = null;
+  }
   const request = beginPageRequest();
   error.value = '';
   try {
     let query = '';
+    if (currentPath.value === '/users') {
+      const params = new URLSearchParams();
+      if (userQuery.value) params.set('q', userQuery.value);
+      if (userServerId.value) params.set('server_id', userServerId.value);
+      if (params.size) query = `?${params}`;
+    }
     if (currentPath.value === '/requests') query = `?state=${encodeURIComponent(requestState.value)}`;
     if (currentPath.value === '/logs') query = `?level=${encodeURIComponent(logLevel.value)}&page=${logPage.value}`;
     const response = await getApi<Record<string, any>>(`${currentPath.value}${query}`, request.signal);
-    if (request.signal.aborted) return;
+    if (request.signal.aborted) return false;
+    const listKey = ({ '/history': 'records', '/settings': 'fields' } as Record<string, string>)[currentPath.value] ?? currentPath.value.slice(1);
+    if (!Array.isArray(response.data?.[listKey])) throw new Error('页面数据不完整，请重试。');
+    if (currentPath.value === '/users' && userServerId.value && Array.isArray(response.data?.servers)
+      && !response.data.servers.some((server: { id: number }) => String(server.id) === userServerId.value)) {
+      userServerId.value = '';
+      resetSelection();
+      return loadResource();
+    }
+    if (currentPath.value === '/settings' && (!response.data?.fields.length || response.data.fields.some(
+      (row: SettingRow) => !row?.name || !('value' in row),
+    ))) throw new Error('设置数据不完整，请重试。');
     pageData.value = response.data; data.value = null;
     if (currentPath.value === '/settings') {
+      settingsPage = pageData.value;
       connectionResult.value = {};
       settingsNotice.value = settingsError.value = '';
       settings.value = response.data?.fields || [];
       registrationServers.value = response.data?.registration_servers || [];
       registrationServerId.value = response.data?.registration_server_id ?? null;
+      settingsBaseline.value = {
+        values: Object.fromEntries(settings.value.map(row => [row.name, row.value])),
+        registrationServerId: registrationServerId.value,
+      };
       void loadActivationImage();
     }
+    return true;
   } catch (reason) {
-    if (request.signal.aborted) return;
+    if (request.signal.aborted) return false;
     const fallback = currentPath.value === '/history' ? '播放历史加载失败，请稍后重试。' : '页面加载失败，请稍后重试。';
     fail(reason, fallback);
+    return false;
   } finally {
     if (pageRequest === request) {
       pageRequest = null;
@@ -684,34 +800,59 @@ async function changeLogPage(delta: number): Promise<void> {
   logPage.value = next;
   await loadResource();
 }
-async function load(): Promise<void> {
-  if (!online.value) { error.value = '当前离线，无法加载管理数据。'; loading.value = false; return; }
-  loading.value = true;
+async function load(silent = false): Promise<boolean> {
+  if (!online.value) { error.value = '当前离线，无法加载管理数据。'; loading.value = false; return false; }
+  if (!silent) loading.value = true;
   error.value = '';
   if (!csrfToken.value) {
+    const request = beginPageRequest();
     try {
-      const response = await getApi<{ csrf_token: string }>('/auth/csrf');
+      const response = await getApi<{ csrf_token: string }>('/auth/csrf', request.signal);
+      if (request.signal.aborted) return false;
+      pageRequest = null;
       csrfToken.value = response.data?.csrf_token || '';
       if (!csrfToken.value) throw new Error('未能建立安全会话，请重试。');
     } catch (reason) {
+      if (request.signal.aborted) return false;
+      pageRequest = null;
       fail(reason, '未能建立安全会话，请重试。');
       loading.value = false;
-      return;
+      return false;
     }
   }
-  if (disposed) return;
-  if (isDashboard.value) await loadDashboard(); else await loadResource();
+  if (disposed) return false;
+  return isDashboard.value ? loadDashboard(silent) : loadResource(silent);
 }
+const settingsBaseline = ref<{ values: Record<string, unknown>; registrationServerId: number | null } | null>(null);
+const dirtyCategories = computed(() => {
+  const saved = settingsBaseline.value;
+  const categories = new Set<string>();
+  if (!saved) return categories;
+  if (registrationEnabled.value && registrationServerId.value !== saved.registrationServerId) categories.add('常规设置');
+  for (const row of settings.value) {
+    if (row.value !== saved.values[row.name]) {
+      categories.add(row.name.includes('.') || notificationFieldNames.has(row.name) ? '通知' : '常规设置');
+    }
+  }
+  return categories;
+});
+const settingsDirty = computed(() => dirtyCategories.value.size > 0);
+function warnBeforeUnload(event: BeforeUnloadEvent): void {
+  event.preventDefault();
+  event.returnValue = true;
+}
+watch(settingsDirty, (dirty, _, onCleanup) => {
+  if (!dirty) return;
+  window.addEventListener('beforeunload', warnBeforeUnload);
+  onCleanup(() => window.removeEventListener('beforeunload', warnBeforeUnload));
+});
 async function refresh(): Promise<void> {
   if (refreshDisabled.value) return;
-  if (currentPath.value === '/settings' && pageData.value && !window.confirm('刷新将丢弃未保存的设置，确认继续？')) return;
+  if (currentPath.value === '/settings' && settingsDirty.value && !window.confirm('刷新成功后将替换未保存的设置，确认继续？')) return;
   refreshing.value = true;
   areaNotice.value = areaError.value = '';
   try {
-    if (!csrfToken.value) await load();
-    else if (isDashboard.value) await loadDashboard(true);
-    else await loadResource(true);
-    if (!error.value) {
+    if (await load(Boolean(data.value || pageData.value))) {
       cooldownUntil.value = Date.now() + 10000;
       writeCooldown(cooldownUntil.value);
     }
@@ -723,27 +864,36 @@ async function refresh(): Promise<void> {
 async function run(action: string, fn: () => Promise<void>): Promise<boolean> {
   if (busy.value || !online.value) return false;
   busy.value = action; error.value = ''; areaError.value = ''; areaNotice.value = '';
-  try { await fn(); areaNotice.value = '操作已完成。'; return true; } catch (reason) { areaError.value = reason instanceof Error ? reason.message : '操作失败，请稍后重试。'; if (reason instanceof ApiError && reason.status === 401) fail(reason, '操作失败，请稍后重试。'); return false; } finally { busy.value = ''; }
+  const path = currentPath.value;
+  try {
+    await fn();
+    if (path === currentPath.value && action !== 'batch-users') areaNotice.value = '操作已完成。';
+    return true;
+  } catch (reason) {
+    if (path === currentPath.value) areaError.value = reason instanceof Error ? reason.message : '操作失败，请稍后重试。';
+    if (reason instanceof ApiError && reason.status === 401) fail(reason, '操作失败，请稍后重试。');
+    return false;
+  } finally { busy.value = ''; }
 }
 async function stopSession(session: Record<string, any>): Promise<void> {
   if (!window.confirm(`确认停止 ${session.username || '该用户'} 正在播放的《${session.item_name || session.title || '未知内容'}》？`)) return;
   await run('stop', async () => {
     await postApi(`/sessions/${session.server_id}/${encodeURIComponent(String(session.session_id || ''))}/stop`, {}, csrfToken.value);
-    await loadDashboard(true);
+    if (isDashboard.value) await loadDashboard(true);
   });
 }
-async function toggleServer(server: Record<string, any>): Promise<void> { await run(`server-${server.id}`, async () => { await patchApi(`/servers/${server.id}`, { enabled: !server.enabled }, csrfToken.value); await loadResource(true); }); }
-async function syncServer(server: Record<string, any>): Promise<void> { await run(`sync-${server.id}`, async () => { await postApi(`/servers/${server.id}/sync`, {}, csrfToken.value); await loadResource(true); }); }
-async function deleteServer(server: Record<string, any>): Promise<void> { if (!window.confirm(`确认删除服务器“${server.name}”？这不会删除 Emby 端的数据，管理端删除操作不可撤销。`)) return; await run(`delete-server-${server.id}`, async () => { await deleteApi(`/servers/${server.id}`, csrfToken.value); await loadResource(true); }); }
-async function addServer(): Promise<void> { await run('add-server', async () => { await postApi('/servers', serverForm.value, csrfToken.value); serverForm.value = { name: '', base_url: '', api_key: '', verify_ssl: false }; await loadResource(true); }); }
-async function updateUser(user: Record<string, any>, patch: Record<string, unknown>): Promise<void> { await run(`user-${user.id}`, async () => { await patchApi(`/users/${user.id}`, patch, csrfToken.value); await loadResource(true); }); }
-async function deleteUser(user: Record<string, any>): Promise<void> { if (!window.confirm(`确认永久删除用户“${user.username}”？此操作不可撤销。`)) return; await run(`delete-user-${user.id}`, async () => { await deleteApi(`/users/${user.id}`, csrfToken.value); await loadResource(true); }); }
-async function addUser(): Promise<void> { await run('add-user', async () => { await postApi('/users', { ...userForm.value, server_id: Number(userForm.value.server_id) }, csrfToken.value); userForm.value = { server_id: '', username: '', password: '', ordinary_registration: true, allow_playback: true }; await loadResource(true); }); }
+async function toggleServer(server: Record<string, any>): Promise<void> { await run(`server-${server.id}`, async () => { await patchApi(`/servers/${server.id}`, { enabled: !server.enabled }, csrfToken.value); if (currentPath.value === '/servers') await loadResource(true); }); }
+async function syncServer(server: Record<string, any>): Promise<void> { await run(`sync-${server.id}`, async () => { await postApi(`/servers/${server.id}/sync`, {}, csrfToken.value); if (currentPath.value === '/servers') await loadResource(true); }); }
+async function deleteServer(server: Record<string, any>): Promise<void> { if (!window.confirm(`确认删除服务器“${server.name}”？这不会删除 Emby 端的数据，管理端删除操作不可撤销。`)) return; await run(`delete-server-${server.id}`, async () => { await deleteApi(`/servers/${server.id}`, csrfToken.value); if (currentPath.value === '/servers') await loadResource(true); }); }
+async function addServer(): Promise<void> { await run('add-server', async () => { await postApi('/servers', serverForm.value, csrfToken.value); serverForm.value = { name: '', base_url: '', api_key: '', verify_ssl: false }; if (currentPath.value === '/servers') await loadResource(true); }); }
+async function updateUser(user: Record<string, any>, patch: Record<string, unknown>): Promise<void> { await run(`user-${user.id}`, async () => { await patchApi(`/users/${user.id}`, patch, csrfToken.value); if (currentPath.value === '/users') await loadResource(true); }); }
+async function deleteUser(user: Record<string, any>): Promise<void> { if (!window.confirm(`确认永久删除用户“${user.username}”？此操作不可撤销。`)) return; await run(`delete-user-${user.id}`, async () => { await deleteApi(`/users/${user.id}`, csrfToken.value); if (currentPath.value === '/users') await loadResource(true); }); }
+async function addUser(): Promise<void> { await run('add-user', async () => { await postApi('/users', { ...userForm.value, server_id: Number(userForm.value.server_id) }, csrfToken.value); userForm.value = { server_id: '', username: '', password: '', ordinary_registration: true, allow_playback: true }; if (currentPath.value === '/users') await loadResource(true); }); }
 function groupKey(group: RequestGroup): string { return `${group.server_id}:${group.media_type}:${group.tmdb_id}`; }
 async function confirmRequest(group: RequestGroup): Promise<void> {
   const succeeded = await run(`confirm-${groupKey(group)}`, async () => {
     await postApi(`/requests/${group.server_id}/${group.media_type}/${group.tmdb_id}/confirm`, {}, csrfToken.value);
-    await loadResource(true);
+    if (currentPath.value === '/requests') await loadResource(true);
   });
   if (succeeded && selectedRequest.value && groupKey(selectedRequest.value) === groupKey(group)) {
     selectedRequest.value = { ...selectedRequest.value, status: 'in_library' };
@@ -754,30 +904,38 @@ async function rejectRequest(group: RequestGroup): Promise<void> {
   if (!window.confirm(`确认忽略《${group.title}》在此服务器上的所有待处理求片？这可能同时取消对应的 MoviePilot 订阅。`)) return;
   const succeeded = await run(`reject-${groupKey(group)}`, async () => {
     await postApi(`/requests/${group.server_id}/${group.media_type}/${group.tmdb_id}/reject`, { reason: rejectReasons.value[groupKey(group)] || '' }, csrfToken.value);
-    await loadResource(true);
+    if (currentPath.value === '/requests') await loadResource(true);
   });
   if (succeeded && selectedRequest.value && groupKey(selectedRequest.value) === groupKey(group)) {
     selectedRequest.value = { ...selectedRequest.value, status: 'rejected' };
     requestDetailNotice.value = '已忽略求片，当前列表已更新。';
   }
 }
-async function generateCodes(): Promise<void> { await run('generate-codes', async () => { await postApi('/codes', codeForm.value, csrfToken.value); await loadResource(true); }); }
+async function generateCodes(): Promise<void> { await run('generate-codes', async () => { await postApi('/codes', codeForm.value, csrfToken.value); if (currentPath.value === '/codes') await loadResource(true); }); }
 async function deleteCode(code: Record<string, any>): Promise<void> {
   if (code.used || !window.confirm(`确认删除尾号为 ${String(code.code).slice(-4)} 的兑换码？删除后将无法使用。`)) return;
   await run(`delete-code-${code.id}`, async () => {
     await deleteApi(`/codes/${code.id}`, csrfToken.value);
-    await loadResource(true);
+    if (currentPath.value === '/codes') await loadResource(true);
   });
 }
 async function patchSettings(values: Record<string, unknown>): Promise<void> {
   const response = await patchApi<{ fields: SettingRow[]; registration_server_id: number | null; registration_servers: Record<string, any>[] }>('/settings', values, csrfToken.value);
   // Only replace submitted fields. Other tabs and channels can still contain drafts.
   const saved = response.data;
-  if (!saved) throw new Error('缺少保存结果');
-  const fields = new Map(saved.fields.map((row) => [row.name, row]));
-  settings.value = settings.value.map((row) => row.name in values ? fields.get(row.name) ?? row : row);
-  if ('registration_server_id' in values) registrationServerId.value = saved.registration_server_id;
-  registrationServers.value = saved.registration_servers;
+  const baseline = settingsBaseline.value;
+  if (!baseline || !Array.isArray(saved?.fields) || ('registration_server_id' in values && !('registration_server_id' in saved))) throw new Error('缺少保存结果');
+  const fields = new Map(saved.fields.map(row => [row.name, row]));
+  const submitted = settings.value.filter(row => row.name in values);
+  if (submitted.some(row => !('value' in (fields.get(row.name) ?? {})))) throw new Error('保存结果不完整');
+  settings.value = settings.value.map(row => {
+    if (!(row.name in values)) return row;
+    const updated = fields.get(row.name)!;
+    baseline.values[row.name] = updated.value;
+    return updated;
+  });
+  if ('registration_server_id' in values) registrationServerId.value = baseline.registrationServerId = saved.registration_server_id;
+  if (Array.isArray(saved.registration_servers)) registrationServers.value = saved.registration_servers;
 }
 async function saveSettings(): Promise<void> {
   if (busy.value || settingsBusy.value || !online.value || loading.value || refreshing.value) return;
@@ -924,7 +1082,16 @@ async function deleteWecomMenu(): Promise<void> {
   } catch (reason) { handleMenuError(reason, '删除'); }
   finally { menuBusy.value = ''; }
 }
-async function logout(): Promise<void> { await run('logout', async () => { await postApi('/auth/logout', {}, csrfToken.value); window.location.assign('/login'); }); }
+async function logout(): Promise<void> {
+  if (busy.value || !online.value || notificationDialogBusy.value) return;
+  if (settingsDirty.value && !window.confirm('还有未保存的设置，确认放弃修改并退出登录？')) return;
+  await run('logout', async () => {
+    await postApi('/auth/logout', {}, csrfToken.value);
+    try { sessionStorage.removeItem(filterKey); } catch { /* Storage may be unavailable. */ }
+    window.removeEventListener('beforeunload', warnBeforeUnload);
+    window.location.assign('/login');
+  });
+}
 function updateAvailability(): void {
   online.value = navigator.onLine;
   if (document.hidden || !online.value) {
@@ -939,8 +1106,37 @@ function updateAvailability(): void {
   } else if (isDashboard.value) void loadDashboard(Boolean(data.value));
   else if (!pageData.value) void loadResource();
 }
+const { follow, navigate } = useWorkspaceNavigation(nav, syncPage);
+usePaneScroll(() => currentPath.value, contentPane, loading);
+function syncPage(): void {
+  const next = location.pathname === '/' ? '/dashboard' : location.pathname;
+  closeMore();
+  if (currentPath.value === next || !nav.some(item => item.path === next)) return;
+  stopPolling();
+  pageRequest?.abort();
+  pageRequest = null;
+  detailRequest?.abort();
+  requestDetailBusy.value = false;
+  closeRequestDetails();
+  if (currentPath.value === '/users') {
+    resetSelection();
+    searchInput.value = userQuery.value;
+  }
+  userDialogOpen.value = watchTimeLoading.value = false;
+  notificationDialogChannel.value = null;
+  closeWatchDatePicker();
+  areaNotice.value = areaError.value = error.value = '';
+  data.value = null;
+  pageData.value = null;
+  currentPath.value = next;
+  document.title = `${pageTitle.value} · Emby Apex`;
+  if (next === '/settings' && settingsPage) {
+    pageData.value = settingsPage;
+    loading.value = false;
+  } else void load();
+}
 function goBack(): void {
-  navigateBack('admin');
+  navigateBack('admin', navigate);
 }
 function closeMore(): void {
   moreOpen.value = false;
@@ -954,6 +1150,7 @@ function toggleMoreSearch(): void {
 }
 function cleanup(): void {
   disposed = true;
+  detailRequest?.abort();
   stopPolling();
   pageRequest?.abort();
   releaseActivationPreview();
@@ -977,39 +1174,133 @@ onBeforeUnmount(cleanup);
 </script>
 
 <template>
-  <div class="admin-layout">
+  <div class="admin-layout" @click="follow">
     <aside class="sidebar" aria-label="管理导航">
       <div class="brand-block"><img :src="'/static/brand-logo.png'" alt=""><div class="brand-copy"><strong>Emby Apex</strong><span>媒体服务运营台</span></div></div>
       <AppNav class="sidebar-nav" :items="nav" :active-path="currentPath" aria-label="管理导航" />
       <div class="sidebar-foot"><button class="sm" type="button" :disabled="refreshDisabled" @click="refresh"><RefreshCw :size="15" /><span class="nav-label">{{ cooldownLabel }}</span></button><button class="sm" type="button" :disabled="busy === 'logout'" @click="logout"><LogOut :size="15" /><span class="nav-label">退出登录</span></button></div>
     </aside>
-    <div class="admin-main">
-      <header class="mobile-topbar"><button class="back-button" type="button" aria-label="返回上一页" title="返回上一页" @click="goBack"><ArrowLeft :size="20" /></button><div class="brand-block"><img :src="'/static/logoicon.png'" alt=""><div class="brand-copy"><strong>Emby Apex</strong><span>运营台</span></div></div><button class="mobile-menu" type="button" aria-haspopup="dialog" :aria-expanded="moreOpen" aria-controls="mobile-more-dialog" aria-label="打开更多菜单" @click="toggleMore"><MoreHorizontal :size="20" /></button></header>
+    <div ref="contentPane" class="admin-main">
       <main class="page-container">
+        <header class="portal-header bar admin-header">
+          <button class="back-button" type="button" aria-label="返回上一页" title="返回上一页" @click="goBack"><ArrowLeft :size="20" /></button>
+          <h1 class="portal-brand"><img :src="'/static/brand-logo.png'" alt=""><span>{{ pageTitle }}</span></h1>
+          <div class="actions">
+            <button class="link" type="button" :aria-label="cooldownLabel" :title="cooldownLabel" :disabled="refreshDisabled" @click="refresh"><LoaderCircle v-if="refreshing" class="spin" :size="15" /><RefreshCw v-else :size="15" />{{ refreshing ? '刷新中' : cooldownLabel }}</button>
+            <button class="link mobile-menu" type="button" aria-haspopup="dialog" :aria-expanded="moreOpen" aria-controls="mobile-more-dialog" aria-label="打开更多菜单" @click="toggleMore"><MoreHorizontal :size="20" /></button>
+          </div>
+        </header>
         <template v-if="currentPath !== '/settings'">
-        <div class="page-head"><div class="row"><button class="back-button hide-sm" type="button" aria-label="返回上一页" title="返回上一页" @click="goBack"><ArrowLeft :size="19" /></button><div><h1>{{ pageTitle }}</h1><p class="small muted admin-brand-subtitle">Emby Apex 管理端</p></div></div><button class="secondary" type="button" :disabled="refreshDisabled" @click="refresh"><LoaderCircle v-if="refreshing" class="spin" :size="16" /><RefreshCw v-else :size="16" />{{ refreshing ? '刷新中' : cooldownLabel }}</button></div>
-        <div v-if="error && currentPath !== '/history' && currentPath !== '/settings'" class="msg error" role="alert"><AlertCircle :size="18" /><span>{{ error }}</span></div>
+        <div v-if="error" class="msg error vue-feedback" role="alert"><AlertCircle :size="18" aria-hidden="true" /><span>{{ error }}</span><button class="secondary sm" type="button" :disabled="refreshDisabled" @click="data || pageData ? refresh() : load()">重试</button></div>
         <div v-if="!online" class="msg notice" role="status"><WifiOff :size="18" />当前离线，管理数据刷新已禁用。</div>
-        <div v-if="(areaNotice || areaError) && currentPath !== '/settings'" :class="['msg', areaError ? 'error' : 'notice']" role="status"><AlertCircle v-if="areaError" :size="18" /><CheckCircle2 v-else :size="18" />{{ areaError || areaNotice }}</div>
-        <div v-if="loading" class="panel vue-state"><LoaderCircle class="spin" :size="22" /><span>正在加载…</span></div>
+        <div v-if="areaNotice || areaError" :class="['msg', areaError ? 'error' : 'notice']" role="status"><AlertCircle v-if="areaError" :size="18" /><CheckCircle2 v-else :size="18" />{{ areaError || areaNotice }}</div>
+        <UiLoading v-if="loading" class="panel vue-state" :label="`正在加载${pageTitle}…`" />
 
         <template v-else-if="data">
-          <div class="cards"><div class="card"><div class="n">{{ data.summary.playing }}</div><div class="l">正在播放</div></div><div class="card"><div class="n">{{ data.summary.servers }}</div><div class="l">服务器</div></div><div class="card"><div class="n">{{ data.summary.users }}</div><div class="l">用户总数</div></div><div class="card"><div class="n">{{ data.summary.disabled }}</div><div class="l">已停用</div></div><div class="card"><div class="n">{{ data.summary.expiring }}</div><div class="l">即将到期</div></div><div class="card"><div class="n">{{ data.watch_time.hours }}h</div><div class="l">{{ data.watch_time.date }} 观看时长</div></div></div>
+          <div class="cards">
+            <div class="card"><div class="l">正在播放<Film :size="17" /></div><div class="n">{{ data.summary.playing }}</div></div>
+            <div class="card"><div class="l">服务器<Server :size="17" /></div><div class="n">{{ data.summary.servers }}</div></div>
+            <div class="card"><div class="l">用户总数<Users :size="17" /></div><div class="n">{{ data.summary.users }}</div></div>
+            <div class="card"><div class="l">已停用<AlertCircle :size="17" /></div><div class="n">{{ data.summary.disabled }}</div></div>
+            <div class="card"><div class="l">即将到期<CalendarClock :size="17" /></div><div class="n">{{ data.summary.expiring }}</div></div>
+            <div class="card"><div class="l">观看时长<Clock3 :size="17" /></div><div class="n">{{ data.watch_time.hours }}<small>h</small></div><time :datetime="data.watch_time.date">{{ data.watch_time.date }}</time></div>
+          </div>
+          <div class="dashboard-panels">
           <section class="panel"><div class="row" style="justify-content:space-between"><h2>正在播放</h2><span class="small muted">{{ online ? `每 ${data.poll_interval} 秒自动刷新` : '自动刷新已暂停' }}</span></div><div v-if="!data.sessions.length" class="empty">当前没有正在播放的会话。</div><table v-else><thead><tr><th>用户</th><th>内容</th><th>客户端</th><th>进度</th><th>操作</th></tr></thead><tbody><tr v-for="session in data.sessions" :key="`${session.server_id}:${session.session_id}`"><td>{{ session.username || '—' }}</td><td>{{ session.item_name || session.title || '—' }}</td><td>{{ session.client || session.device_name || '—' }}</td><td>{{ session.progress_percent ?? '—' }}{{ session.progress_percent != null ? '%' : '' }}</td><td><button class="danger sm" type="button" :disabled="Boolean(busy) || !online" @click="stopSession(session)">停止</button></td></tr></tbody></table></section>
           <section class="panel"><div class="vue-section-heading watch-time-heading"><div><h2>用户观看时长排行</h2><p class="hint">只统计已结束的播放记录，按观看时长排序。</p></div><div class="watch-date-controls"><div class="watch-date-picker"><span class="watch-date-label">选择日期</span><button class="secondary sm watch-date-trigger" type="button" aria-haspopup="dialog" :aria-expanded="watchDatePickerOpen" :disabled="!online" @click="openWatchDatePicker"><LoaderCircle v-if="watchTimeLoading" class="spin" :size="14" />{{ watchTimeLoading ? '加载中…' : data.watch_time.date }}</button><div v-if="watchDatePickerOpen" class="watch-date-popover" role="dialog" aria-label="选择观看时长日期"><div class="watch-date-popover-head"><button class="icon-button" type="button" aria-label="上个月" title="上个月" :disabled="watchDatePreviousDisabled" @click="shiftWatchDateMonth(-1)"><ChevronLeft :size="17" /></button><strong>{{ watchDateMonthLabel }}</strong><button class="icon-button" type="button" aria-label="下个月" title="下个月" :disabled="watchDateNextDisabled" @click="shiftWatchDateMonth(1)"><ChevronRight :size="17" /></button></div><div class="watch-date-weekdays"><span v-for="weekday in watchWeekdays" :key="weekday">{{ weekday }}</span></div><div class="watch-date-grid"><button v-for="day in watchDateDays" :key="day.iso" class="watch-date-day" :class="{ muted: !day.inMonth, selected: day.iso === data.watch_time.date }" type="button" :disabled="day.disabled" @click="selectWatchDate(day)">{{ day.label }}</button></div><div class="watch-date-actions"><button class="secondary sm" type="button" :disabled="watchTimeLoading || data.watch_time.date === data.watch_time.max_date" @click="returnToToday">今天</button><button class="primary sm" type="button" @click="closeWatchDatePicker">完成</button></div></div></div></div></div><div v-if="watchTimeError" class="msg error" role="alert"><AlertCircle :size="16" />{{ watchTimeError }}</div><div v-else-if="!data.watch_time.users.length" class="empty">{{ data.watch_time.date }} 暂无已完成的播放记录。</div><table v-else><thead><tr><th>用户</th><th>服务器</th><th>播放次数</th><th>观看时长</th></tr></thead><tbody><tr v-for="(user, index) in data.watch_time.users" :key="`${user.server_id ?? user.username}:${user.emby_user_id ?? index}`"><td>{{ user.username || '—' }}</td><td>{{ user.server_name || '—' }}</td><td>{{ user.plays }}</td><td>{{ playbackDuration(user.seconds ?? user.hours * 3600) }}</td></tr></tbody></table></section>
           <section class="panel"><div class="row" style="justify-content:space-between"><h2>播放趋势</h2><span class="small muted">最近 7 天</span></div><div class="chart-bars" aria-label="最近 7 天播放次数"><div v-for="point in data.trend" :key="point.date" class="chart-bar" :title="`${point.date}：${point.plays} 次`"><i :style="{ height: `${(point.plays / maxPlays) * 100}%` }"></i><span>{{ point.date.slice(5) }}</span></div></div></section>
           <section class="panel"><h2>服务器状态</h2><div v-if="!data.servers.length" class="empty">还没有添加服务器。</div><table v-else><thead><tr><th>名称</th><th>地址</th><th>版本</th><th>状态</th><th>最近成功</th></tr></thead><tbody><tr v-for="server in data.servers" :key="server.id"><td>{{ server.name }}</td><td class="small muted">{{ server.base_url || '—' }}</td><td>{{ server.server_version || '—' }}</td><td><span class="badge" :class="server.status === 'ok' ? 'ok' : server.status === 'error' ? 'off' : ''">{{ server.status === 'ok' ? '正常' : server.status === 'error' ? '异常' : '已暂停' }}</span></td><td class="small muted">{{ formatDateTime(server.last_ok_at) }}</td></tr></tbody></table></section>
           <section class="panel"><h2>最近动作</h2><div v-if="!data.logs.length" class="empty">暂无记录</div><table v-else><tbody><tr v-for="log in data.logs" :key="`${log.created_at}:${log.action}`"><td class="small muted">{{ formatDateTime(log.created_at) }}</td><td>{{ ['user_policy_updated', 'emby_policy_updated', 'policy_updated'].includes(log.action) ? '播放策略' : log.action }}</td><td>{{ log.detail || '—' }}</td></tr></tbody></table></section>
+          </div>
         </template>
 
         <template v-else-if="pageData && currentPath === '/users'">
-          <section class="panel"><h2>创建用户</h2><form class="grid" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr))" @submit.prevent="addUser"><label>服务器<select v-model="userForm.server_id" required><option value="" disabled>选择服务器</option><option v-for="server in servers" :key="server.id" :value="server.id">{{ server.name }}</option></select></label><label>用户名<input v-model="userForm.username" required></label><label>密码<input v-model="userForm.password" type="password" required></label><label class="row"><input v-model="userForm.ordinary_registration" type="checkbox">普通注册</label><label class="row"><input v-model="userForm.allow_playback" type="checkbox">允许播放</label><button class="primary" type="submit">创建用户</button></form></section>
-          <section class="panel"><div class="row" style="justify-content:space-between"><h2>用户列表</h2><span class="muted small">{{ users.length }} 个用户</span></div><div v-if="!users.length" class="empty">暂无用户。</div><div v-else class="user-card-grid"><article v-for="user in users" :key="user.id" class="user-card" role="button" tabindex="0" @click="openUserDetails(user)" @keydown.enter.self="openUserDetails(user)"><div class="user-card-header"><div class="user-avatar"><Users :size="20" /></div><div class="user-card-title"><h3>{{ user.username }}</h3><span class="muted small">{{ user.server_name || '未分配服务器' }}</span></div><span class="badge" :class="user.is_disabled ? 'off' : 'ok'">{{ user.is_disabled ? '已停用' : '正常' }}</span></div><div class="user-card-facts"><span><ShieldCheck :size="14" />{{ user.playback_enabled ? '允许播放' : '禁止播放' }}</span><span><CalendarClock :size="14" />{{ user.expires_at ? formatDateTime(user.expires_at) : '永久账户' }}</span><span>{{ user.portal_enabled ? '用户端已开通' : '用户端未开通' }}</span></div><div class="user-card-actions" @click.stop><button class="sm" type="button" :disabled="user.is_admin" :title="user.is_admin ? '管理员账号不可停用' : ''" @click="updateUser(user, { disabled: !user.is_disabled })">{{ user.is_disabled ? '启用' : '停用' }}</button><button class="sm" type="button" @click="updateUser(user, { playback_enabled: !user.playback_enabled })">切换播放</button><button v-if="!user.is_admin" class="danger sm icon-action" type="button" aria-label="删除用户" title="删除用户" @click="deleteUser(user)"><Trash2 :size="14" /></button><span v-else class="muted small">管理员账号</span></div></article></div></section>
+          <section class="panel"><h2>创建用户</h2><form class="grid create-form create-user" @submit.prevent="addUser"><label>服务器<select v-model="userForm.server_id" required><option value="" disabled>选择服务器</option><option v-for="server in servers" :key="server.id" :value="server.id">{{ server.name }}</option></select></label><label>用户名<input v-model="userForm.username" required></label><label>密码<input v-model="userForm.password" type="password" required></label><label class="row"><input v-model="userForm.ordinary_registration" type="checkbox">普通注册</label><label class="row"><input v-model="userForm.allow_playback" type="checkbox">允许播放</label><button class="primary" type="submit">创建用户</button></form></section>
+          <section class="panel user-list">
+            <div class="vue-section-heading"><h2>用户列表</h2><span class="muted small">{{ visibleUsers.length }} 个用户</span></div>
+            <form class="user-filters" role="search" @submit.prevent="filterUsers()">
+              <input v-model="searchInput" type="search" aria-label="搜索用户名" placeholder="搜索用户名" maxlength="128" :disabled="userLocked">
+              <select aria-label="筛选服务器" :value="userServerId" :disabled="userLocked" @change="filterUsers(($event.target as HTMLSelectElement).value)">
+                <option value="">全部服务器</option>
+                <option v-for="server in servers" :key="server.id" :value="String(server.id)">{{ server.name }}</option>
+              </select>
+              <select aria-label="筛选用户状态" :value="userStatus" :disabled="userLocked" @change="filterUsers(userServerId, ($event.target as HTMLSelectElement).value)">
+                <option value="all">全部状态</option><option value="enabled">正常</option><option value="disabled">已停用</option>
+                <option value="playing_allowed">允许播放</option><option value="playing_blocked">禁止播放</option>
+              </select>
+              <button class="primary" type="submit" :disabled="userLocked"><Search :size="16" />搜索</button>
+              <button type="button" class="secondary" :disabled="userLocked" @click="searchInput = ''; filterUsers('', 'all')">重置</button>
+            </form>
+            <div v-if="selectableIds.length" class="user-batch row">
+              <label class="row"><input type="checkbox" :checked="selectedUserIds.length === selectableIds.length"
+                :indeterminate="selectedUserIds.length > 0 && selectedUserIds.length < selectableIds.length"
+                :disabled="userLocked || searchInput.trim() !== userQuery" @change="selectedUserIds = ($event.target as HTMLInputElement).checked ? [...selectableIds] : []">全选普通用户</label>
+              <span class="small muted" role="status">{{ busy === 'batch-users' ? '处理中…' : `已选 ${selectedUserIds.length} / ${selectableIds.length}` }}</span>
+              <div v-if="selectedUserIds.length" class="batch-actions">
+                <button v-for="(label, action) in batchActions" :key="action" type="button" class="sm" :class="action.endsWith('disable') ? 'danger' : 'secondary'"
+                  :disabled="userLocked || searchInput.trim() !== userQuery" @click="batchUsers(action)">{{ label }}</button>
+              </div>
+            </div>
+            <div v-if="batchReport" class="msg batch-report" :class="batchIssues.length ? 'error' : 'notice'" role="status">
+              <strong>{{ batchReport }}</strong><div v-for="(issue, index) in batchIssues" :key="index">{{ issue }}</div>
+            </div>
+            <div v-if="!visibleUsers.length" class="empty">{{ userQuery || userServerId || userStatus !== 'all' ? '没有符合筛选条件的用户。' : '暂无用户。' }}</div>
+            <div v-else class="user-card-grid">
+              <article v-for="user in visibleUsers" :key="user.id" class="user-card" :class="{ selected: selectedUserIds.includes(user.id) }" @click="!userLocked && openUserDetails(user)">
+                <div class="user-card-header">
+                  <label v-if="!user.is_admin" class="user-avatar user-pick" @click.stop>
+                    <input v-model="selectedUserIds" type="checkbox" :value="user.id" :aria-label="`选择 ${user.username}（${user.server_name}）`" :disabled="userLocked || searchInput.trim() !== userQuery">
+                  </label>
+                  <div v-else class="user-avatar"><Users :size="20" /></div>
+                  <div class="user-card-title" role="button" tabindex="0" :aria-disabled="userLocked" @keydown.enter.prevent="!userLocked && openUserDetails(user)" @keydown.space.prevent="!userLocked && openUserDetails(user)">
+                    <h3>{{ user.username }}</h3><span class="muted small">{{ user.server_name || '未分配服务器' }}</span>
+                  </div>
+                  <span class="badge" :class="user.is_disabled ? 'off' : 'ok'">{{ user.is_disabled ? '已停用' : '正常' }}</span>
+                </div>
+                <div class="user-card-facts">
+                  <span><ShieldCheck :size="14" />{{ user.playback_enabled ? '允许播放' : '禁止播放' }}</span>
+                  <span><CalendarClock :size="14" />{{ user.expires_at ? formatDateTime(user.expires_at) : '永久账户' }}</span>
+                  <span>{{ user.portal_enabled ? '用户端已开通' : '用户端未开通' }}</span>
+                </div>
+                <div class="user-card-actions" @click.stop>
+                  <button class="sm" type="button" :disabled="user.is_admin || userLocked" :title="user.is_admin ? '管理员账号不可停用' : ''" @click="updateUser(user, { disabled: !user.is_disabled })">{{ user.is_disabled ? '启用' : '停用' }}</button>
+                  <button class="sm" type="button" :disabled="userLocked" @click="updateUser(user, { playback_enabled: !user.playback_enabled })">切换播放</button>
+                  <button v-if="!user.is_admin" class="danger sm icon-action" type="button" :disabled="userLocked" aria-label="删除用户" title="删除用户" @click="deleteUser(user)"><Trash2 :size="14" /></button>
+                  <span v-else class="muted small">管理员账号</span>
+                </div>
+              </article>
+            </div>
+          </section>
         </template>
 
         <template v-else-if="pageData && currentPath === '/servers'">
-          <section class="panel"><h2>添加服务器</h2><form class="grid" style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr))" @submit.prevent="addServer"><label>名称<input v-model="serverForm.name" required></label><label>地址<input v-model="serverForm.base_url" type="url" placeholder="https://emby.example" required></label><label>API Key<input v-model="serverForm.api_key" type="password" required></label><label class="row"><input v-model="serverForm.verify_ssl" type="checkbox">验证 TLS</label><button class="primary" type="submit">添加服务器</button></form></section>
-          <section class="panel"><h2>服务器列表</h2><div v-if="!servers.length" class="empty">暂无服务器。</div><table v-else><thead><tr><th>名称</th><th>地址</th><th>状态</th><th>版本</th></tr></thead><tbody><tr v-for="server in servers" :key="server.id"><td class="list-name-cell"><div>{{ server.name }}</div><div class="list-item-actions"><button class="sm" type="button" @click="toggleServer(server)">{{ server.enabled ? '暂停' : '启用' }}</button><button class="sm" type="button" @click="syncServer(server)">同步</button><button class="danger sm icon-action" type="button" aria-label="删除服务器" title="删除服务器" @click="deleteServer(server)"><Trash2 :size="14" /></button></div></td><td class="small muted">{{ server.base_url }}</td><td><span class="badge" :class="server.enabled ? 'ok' : 'off'">{{ server.enabled ? '启用' : '暂停' }}</span></td><td>{{ server.server_version || '—' }}</td></tr></tbody></table></section>
+          <section class="panel"><h2>添加服务器</h2><form class="grid create-form create-server" @submit.prevent="addServer"><label>名称<input v-model="serverForm.name" required></label><label>地址<input v-model="serverForm.base_url" type="url" placeholder="https://emby.example" required></label><label>API Key<input v-model="serverForm.api_key" type="password" required></label><label class="row"><input v-model="serverForm.verify_ssl" type="checkbox">验证 TLS</label><button class="primary" type="submit">添加服务器</button></form></section>
+          <section class="panel server-list">
+            <h2>服务器列表</h2>
+            <div v-if="!servers.length" class="empty">暂无服务器。</div>
+            <table v-else class="server-table">
+              <thead><tr><th>名称</th><th>地址</th><th>状态</th><th>版本</th><th>操作</th></tr></thead>
+              <tbody>
+                <tr v-for="server in servers" :key="server.id">
+                  <td><strong>{{ server.name }}</strong></td>
+                  <td class="small muted">{{ server.base_url }}</td>
+                  <td><span class="badge" :class="server.enabled ? 'ok' : 'off'">{{ server.enabled ? '启用' : '暂停' }}</span></td>
+                  <td>{{ server.server_version || '—' }}</td>
+                  <td>
+                    <fieldset class="list-item-actions" :aria-label="`${server.name} 操作`" :disabled="Boolean(busy) || !online">
+                      <button type="button" :class="{ resume: !server.enabled }" @click="toggleServer(server)">
+                        <Pause v-if="server.enabled" :size="15" /><Play v-else :size="15" />{{ server.enabled ? '暂停' : '启用' }}
+                      </button>
+                      <button type="button" class="sync" @click="syncServer(server)">
+                        <RefreshCw :size="15" :class="{ spin: busy === `sync-${server.id}` }" />同步
+                      </button>
+                      <button type="button" class="remove" @click="deleteServer(server)"><Trash2 :size="15" />删除</button>
+                    </fieldset>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </section>
         </template>
 
         <template v-else-if="pageData && currentPath === '/requests'">
@@ -1018,11 +1309,11 @@ onBeforeUnmount(cleanup);
         </template>
 
         <template v-else-if="pageData && currentPath === '/codes'">
-          <section class="panel"><h2>生成兑换码</h2><form class="grid" style="grid-template-columns:repeat(auto-fit,minmax(130px,1fr))" @submit.prevent="generateCodes"><label>时长<input v-model.number="codeForm.amount" type="number" min="1" required></label><label>单位<select v-model="codeForm.unit"><option value="minute">分钟</option><option value="hour">小时</option><option value="day">天</option><option value="year">年</option></select></label><label>数量<input v-model.number="codeForm.quantity" type="number" min="1" max="100" required></label><label>备注<input v-model="codeForm.note"></label><button class="primary" type="submit">生成</button></form></section>
+          <section class="panel"><h2>生成兑换码</h2><form class="grid create-form create-codes" @submit.prevent="generateCodes"><label>时长<input v-model.number="codeForm.amount" type="number" min="1" required></label><label>单位<select v-model="codeForm.unit"><option value="minute">分钟</option><option value="hour">小时</option><option value="day">天</option><option value="year">年</option></select></label><label>数量<input v-model.number="codeForm.quantity" type="number" min="1" max="100" required></label><label>备注<input v-model="codeForm.note"></label><button class="primary" type="submit">生成</button></form></section>
           <section class="panel"><h2>兑换码列表</h2><div v-if="!codes.length" class="empty">暂无兑换码。</div><table v-else><thead><tr><th>兑换码</th><th>时长</th><th>状态</th><th>使用者</th><th>操作</th></tr></thead><tbody><tr v-for="code in codes" :key="code.id"><td><code>{{ code.code }}</code></td><td>{{ code.amount }} {{ code.unit }}</td><td>{{ code.used ? '已使用' : '未使用' }}</td><td>{{ code.used_by_username || '—' }}</td><td><button v-if="!code.used" class="danger sm" type="button" aria-label="删除兑换码" title="删除兑换码" :disabled="Boolean(busy) || !online" @click="deleteCode(code)"><Trash2 :size="14" /></button></td></tr></tbody></table></section>
         </template>
 
-        <template v-else-if="currentPath === '/history'"><section class="panel history-panel"><div class="vue-section-heading"><div><h2>播放历史</h2><p class="hint">最近播放记录按时间倒序显示。</p></div></div><div v-if="loading" class="vue-state compact"><LoaderCircle class="spin" :size="22" />正在加载历史…</div><div v-else-if="error" class="msg error" role="alert"><AlertCircle :size="18" />{{ error }}</div><div v-else-if="!history.length" class="empty">暂无播放记录。</div><table v-else><thead><tr><th>用户</th><th>内容</th><th>客户端</th><th>开始时间</th><th>观看秒数</th></tr></thead><tbody><tr v-for="row in history" :key="row.id"><td>{{ row.username || '—' }}</td><td>{{ row.item_name || '—' }}</td><td>{{ row.client || '—' }}</td><td>{{ formatDateTime(row.started_at) }}</td><td>{{ Math.round(row.watched_seconds || 0) }}</td></tr></tbody></table></section></template>
+        <template v-else-if="pageData && currentPath === '/history'"><section class="panel history-panel"><div class="vue-section-heading"><div><h2>播放历史</h2><p class="hint">最近播放记录按时间倒序显示。</p></div></div><div v-if="!history.length" class="empty">暂无播放记录。</div><table v-else><thead><tr><th>用户</th><th>内容</th><th>客户端</th><th>开始时间</th><th>观看秒数</th></tr></thead><tbody><tr v-for="row in history" :key="row.id"><td>{{ row.username || '—' }}</td><td>{{ row.item_name || '—' }}</td><td>{{ row.client || '—' }}</td><td>{{ formatDateTime(row.started_at) }}</td><td>{{ Math.round(row.watched_seconds || 0) }}</td></tr></tbody></table></section></template>
         <template v-else-if="pageData && currentPath === '/logs'"><section class="panel"><div class="vue-section-heading"><div><h2>操作日志</h2><p class="hint">显示全部日志，可按级别筛选。</p></div><label class="small">级别<select :value="logLevel" @change="changeLogLevel(($event.target as HTMLSelectElement).value)"><option value="all">全部</option><option value="info">INFO</option><option value="warning">WARNING</option><option value="error">ERROR</option></select></label></div><div v-if="!logs.length" class="empty">暂无日志。</div><table v-else><thead><tr><th>时间</th><th>级别</th><th>动作</th><th>详情</th></tr></thead><tbody><tr v-for="row in logs" :key="row.id"><td>{{ formatDateTime(row.created_at) }}</td><td>{{ row.level }}</td><td>{{ row.action }}</td><td>{{ row.detail || '—' }}</td></tr></tbody></table><div class="row" style="justify-content:flex-end;gap:8px;margin-top:12px"><button class="secondary sm" type="button" :disabled="logPage <= 1 || loading" @click="changeLogPage(-1)">上一页</button><span class="small muted">第 {{ pageData.page || 1 }} 页</span><button class="secondary sm" type="button" :disabled="!logsHasNext || loading" @click="changeLogPage(1)">下一页</button></div></section></template>
         </template>
         <template v-if="currentPath === '/settings'">
@@ -1030,10 +1321,10 @@ onBeforeUnmount(cleanup);
             <div class="vue-section-heading settings-heading">
               <div><h2>运行设置</h2><p class="hint">保存当前分类的设置。敏感字段留空时保留已保存的值。</p></div>
             </div>
-            <div v-if="loading" class="vue-state" role="status"><LoaderCircle class="spin" :size="22" />正在加载设置…</div>
-            <div v-else-if="error" class="msg error row" role="alert">
-              <AlertCircle :size="18" />{{ error }}
-              <button class="secondary sm" type="button" :disabled="!online" @click="load">重试</button>
+            <UiLoading v-if="loading" label="正在加载设置…" />
+            <div v-else-if="error" class="msg error vue-feedback" role="alert">
+              <AlertCircle :size="18" aria-hidden="true" /><span>{{ error }}</span>
+              <button class="secondary sm" type="button" :disabled="refreshDisabled" @click="pageData ? refresh() : load()">重试</button>
             </div>
             <template v-if="pageData && !loading">
               <div class="settings-toolbar">
@@ -1046,6 +1337,7 @@ onBeforeUnmount(cleanup);
                     <LoaderCircle v-if="busy === 'save-settings'" class="spin" :size="16" /><Save v-else :size="16" />{{ busy === 'save-settings' ? '保存中' : '保存设置' }}
                   </button>
                 </div>
+                <div v-if="settingsDirty" class="settings-draft small" role="status">未保存：{{ [...dirtyCategories].join('、') }}</div>
                 <div v-if="!online" class="msg notice" role="status"><WifiOff :size="17" />当前离线，保存和连接测试已禁用。</div>
                 <div v-else-if="settingsError" class="msg error" role="alert"><AlertCircle :size="16" />{{ settingsError }}<a v-if="settingsError === sessionExpired" href="/login" class="button-link">重新登录</a></div>
                 <div v-else-if="settingsNotice" class="msg notice" role="status"><CheckCircle2 :size="16" />{{ settingsNotice }}</div>
@@ -1137,9 +1429,10 @@ onBeforeUnmount(cleanup);
           <header class="apex-dialog-header"><div><span class="eyebrow">通知渠道配置</span><h2 :id="`notification-config-title-${notificationDialogChannel}`">{{ channelLabel(notificationDialogChannel) }}</h2><p class="muted small">敏感字段只用于提交到当前 Emby Apex，不会显示完整值。</p></div><button class="icon-button" type="button" aria-label="关闭通知配置" title="关闭" @click="closeNotificationDialog"><X :size="19" /></button></header>
           <div class="notification-dialog-type"><span class="notification-dialog-type-label">通知渠道类型</span><span class="notification-dialog-type-value"><component :is="channelIcon(notificationDialogChannel)" :size="18" aria-hidden="true" /><strong>{{ channelLabel(notificationDialogChannel) }}</strong></span></div>
           <fieldset class="notification-dialog-fields" :disabled="Boolean(notificationDialogBusy)">
-            <label v-for="field in [...channelFields(notificationDialogChannel), ...rowsFor(sharedNotificationFields)]" :key="field.name" :class="field.kind === 'bool' ? 'row notification-dialog-switch' : ''">
-              <template v-if="field.kind === 'bool'"><input v-model="field.value" type="checkbox"><span>{{ settingLabel(field) }}</span></template>
-              <template v-else><span>{{ settingLabel(field) }}</span><div class="notification-dialog-field-control" :class="{ 'has-icon': Boolean(settingIcon(field)) }"><component v-if="settingIcon(field)" :is="settingIcon(field)" :size="17" aria-hidden="true" /><input v-model="field.value" :type="field.sensitive || field.kind === 'secret' ? 'password' : field.kind === 'int' ? 'number' : 'text'" :min="field.min ?? undefined" :max="field.max ?? undefined" :placeholder="settingPlaceholder(field)" autocomplete="off"></div></template>
+            <label v-for="field in [...channelFields(notificationDialogChannel), ...rowsFor(sharedNotificationFields)]" :key="field.name">
+              <span>{{ settingLabel(field) }}</span>
+              <span v-if="field.kind === 'bool'" class="notification-dialog-switch"><input v-model="field.value" type="checkbox">{{ field.value ? '已启用' : '已停用' }}</span>
+              <template v-else><div class="notification-dialog-field-control" :class="{ 'has-icon': Boolean(settingIcon(field)) }"><component v-if="settingIcon(field)" :is="settingIcon(field)" :size="17" aria-hidden="true" /><input v-model="field.value" :type="field.sensitive || field.kind === 'secret' ? 'password' : field.kind === 'int' ? 'number' : 'text'" :min="field.min ?? undefined" :max="field.max ?? undefined" :placeholder="settingPlaceholder(field)" autocomplete="off"></div></template>
               <small v-if="settingHint(field)" class="muted">{{ settingHint(field) }}</small>
             </label>
           </fieldset>
@@ -1204,7 +1497,7 @@ onBeforeUnmount(cleanup);
     </nav>
     <Teleport to="body">
       <dialog v-if="moreOpen" id="mobile-more-dialog" open class="open admin-more-dialog" aria-labelledby="mobile-more-title" @click.self="closeMore">
-        <div class="admin-more-shell">
+        <div class="admin-more-shell" @click="follow">
           <header class="admin-more-header">
             <button class="admin-more-icon-button" type="button" aria-label="返回管理端" title="返回管理端" @click="closeMore"><ArrowLeft :size="19" /></button>
             <div class="admin-more-heading"><span>Emby Apex</span><strong id="mobile-more-title">更多功能</strong></div>
@@ -1247,24 +1540,56 @@ onBeforeUnmount(cleanup);
 </template>
 
 <style scoped>
+.user-filters { display: grid; grid-template-columns: minmax(0, 2fr) repeat(2, minmax(0, 1fr)) auto auto; gap: 8px; margin-bottom: 12px; }
+.user-filters > * { min-width: 0; margin: 0; }
+.user-batch { flex-wrap: wrap; gap: 8px 16px; margin: 0 0 12px; }
+.user-batch label, .user-pick { margin: 0; cursor: pointer; }
+.user-batch label { min-height: 40px; }
+.user-card.selected { border-color: var(--primary-hover); background: var(--primary-soft); }
+.user-card-title:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+.batch-actions { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin-left: auto; }
+.batch-report { display: grid; gap: 4px; overflow-wrap: anywhere; max-height: 12rem; overflow: auto; }
+.settings-draft { margin-top: 6px; color: var(--primary-hover); }
+@container (width < 740px) {
+  .user-filters, .batch-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .user-filters input { grid-column: 1 / -1; }
+  .batch-actions { width: 100%; }
+}
 .settings-panel-redesign { overflow: visible; }
-.settings-toolbar { position: sticky; top: env(safe-area-inset-top, 0px); z-index: 3; background: var(--surface); border-bottom: 1px solid var(--border); padding: 8px 0; }
+.settings-toolbar { position: sticky; top: var(--workspace-content); z-index: 3; background: var(--surface); border-bottom: 1px solid var(--border); padding: 8px 0; }
 .settings-controls { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .settings-controls .settings-tabs { padding: 0; margin: 0; border: 0; }
 .settings-toolbar .msg { margin: 8px 0 0; }
 .settings-body, .settings-grid, .notification-config-panel fieldset { min-width: 0; margin: 0; border: 0; padding: 0; }
-.settings-body { padding-top: 18px; }
-.settings-group + .settings-group { border-top: 1px solid var(--border); padding-top: 20px; margin-top: 20px; }
-.settings-group h3 { margin: 0 0 14px; font-size: 15px; }
-.settings-grid { grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr)); align-items: start; }
-.settings-grid label { margin: 0; display: grid; gap: 6px; min-width: 0; font-size: 13px; color: var(--text); }
+.settings-body { padding-top: 24px; }
+.settings-group + .settings-group { border-top: 1px solid var(--border); padding-top: 24px; margin-top: 24px; }
+.settings-group h3 { margin: 0 0 16px; font-size: 16px; }
+.settings-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 20px; }
+.settings-grid label { margin: 0; display: grid; align-content: start; gap: 6px; min-width: 0; font-size: 13px; color: var(--text); }
+.settings-grid label > .row { min-height: 44px; padding: 8px 12px; background: var(--surface-raised); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
+@supports (grid-template-rows: subgrid) {
+  .settings-grid label { grid-row: span 3; grid-template-rows: subgrid; }
+  .settings-grid label > .row { grid-row: 2; }
+  .settings-grid label > small { grid-row: 3; }
+}
+.settings-grid label:nth-child(n+4) { padding-top: 12px; }
+@container (width < 760px) {
+  .settings-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 16px; }
+  .settings-grid label:nth-child(n+3) { padding-top: 12px; }
+  .settings-grid label:last-child:nth-child(odd) { grid-column: 1 / -1; }
+}
+@container (width < 520px) {
+  .settings-grid { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .settings-grid label:nth-child(n) { grid-row: auto; grid-template-rows: auto; padding-top: 0; }
+  .settings-grid label > .row, .settings-grid label > small { grid-row: auto; }
+}
 .settings-grid small { line-height: 1.5; font-size: 12px; overflow-wrap: anywhere; }
 .settings-grid input, .settings-grid select { scroll-margin-top: 135px; }
 .connection-test { margin-top: 12px; }
 .connection-test .msg, .notification-config-panel .apex-dialog-actions .msg { margin: 0; overflow-wrap: anywhere; }
 .notification-config-panel .apex-dialog-actions .msg { flex-basis: 100%; }
 @media (max-width: 480px) {
-  .settings-controls button { min-height: 42px; padding-inline: 8px; gap: 4px; font-size: 13px; }
+  .settings-controls button { padding-inline: 8px; gap: 4px; font-size: 13px; }
   .settings-controls .settings-tabs button { flex: auto; }
   .settings-controls .settings-tabs svg { display: none; }
   .settings-controls > button { flex-grow: 1; }

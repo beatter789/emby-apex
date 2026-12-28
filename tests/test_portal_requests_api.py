@@ -294,6 +294,70 @@ class PortalRequestsApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"ok": True, "data": detail, "error": None})
 
+    def test_live_library_check_is_uncached_scoped_and_does_not_mutate_history(self):
+        self.assertEqual(self.client.get("/api/v1/requests/tmdb/movie/7/library").status_code, 401)
+        self._login_session()
+        live = {
+            "library_state": "not_in_library",
+            "library_checked_at": "2026-12-27T19:00:00+00:00",
+            "library_check_error": None,
+        }
+        with patch("app.api.portal_requests.services.check_media_library", new=AsyncMock(return_value=live)) as check:
+            response = self.client.get(
+                "/api/v1/requests/tmdb/movie/7/library",
+                params={"media_source": "themoviedb", "title": "作品", "year": 2026},
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["data"], live)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        check.assert_awaited_once_with("movie", "themoviedb", "7", "作品", 2026)
+
+        async def find_request_id():
+            async with SessionLocal() as db:
+                return await db.scalar(select(MediaRequest.id).where(MediaRequest.tmdb_id == 101))
+
+        request_id = asyncio.run(find_request_id())
+        with patch("app.api.portal_requests.services.check_media_library", new=AsyncMock(return_value=live)) as check:
+            response = self.client.get(f"/api/v1/requests/{request_id}/library")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        check.assert_awaited_once()
+        self.assertEqual(check.await_args.args[:3], ("movie", "tmdb", "101"))
+        self.assertEqual(self.client.get("/api/v1/requests/99999/library").status_code, 404)
+        lists = self.client.get("/api/v1/requests?compact=true").json()["data"]
+        self.assertEqual(lists["pending"][0]["status"], "pending")
+        self.assertEqual(lists["pending"][0]["library_state"], "unknown")
+        self._login_session(username="same-server-user")
+        self.assertEqual(self.client.get(f"/api/v1/requests/{request_id}/library").status_code, 404)
+
+    def test_live_library_distinguishes_absence_from_upstream_failure(self):
+        self._login_session()
+        url = "/api/v1/requests/tmdb/tv/7/library"
+        with patch.object(services, "moviepilot_enabled", return_value=True), patch.object(
+            services, "MoviePilotClient"
+        ) as factory, patch.object(services, "_search_library_state", new=AsyncMock()) as cached:
+            mp = factory.return_value.__aenter__.return_value
+            mp.existing_episodes.side_effect = [{1: {3, 1}}, {}, None, services.MoviePilotError("private upstream error")]
+            for state, numbers in [("in_library", {"1": [1, 3]}), ("not_in_library", {}), ("unknown", None), ("unknown", None)]:
+                response = self.client.get(url)
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn("private upstream error", response.text)
+                data = response.json()["data"]
+                self.assertEqual(data["library_state"], state)
+                self.assertEqual(data["library_episode_numbers"], numbers)
+                if state == "unknown":
+                    self.assertIsNone(data["library_checked_at"])
+                    self.assertEqual(data["library_check_error"], "unavailable")
+                else:
+                    self.assertTrue(data["library_checked_at"].endswith("+00:00"))
+                    self.assertIsNone(data["library_check_error"])
+            self.assertEqual(mp.existing_episodes.await_count, 4)
+            mp.exists.assert_not_awaited()
+            cached.assert_not_awaited()
+        with patch.object(services, "moviepilot_enabled", return_value=False):
+            data = self.client.get(url).json()["data"]
+            self.assertEqual((data["library_state"], data["library_check_error"], data["library_checked_at"]), ("unknown", "disabled", None))
+
     def test_create_request_persists_detail_snapshot_from_search_result(self):
         self._login_session()
         detail = {
@@ -427,6 +491,8 @@ class PortalRequestsApiTests(unittest.TestCase):
             services, "MoviePilotClient"
         ) as client:
             episodes = client.return_value.__aenter__.return_value.season_episodes
+            existing = client.return_value.__aenter__.return_value.existing_episodes
+            existing.side_effect = [{1: {2}}, {1: {2}}, {1: set()}, {0: {1}}]
             episodes.side_effect = [RuntimeError("private upstream error"), rows]
             failed = self.client.get(f"{url}/season/1")
             self.assertEqual(failed.status_code, 502)
@@ -434,8 +500,11 @@ class PortalRequestsApiTests(unittest.TestCase):
             self.assertNotIn("private upstream error", failed.text)
             detail = self.client.get(url).json()["data"]
             self.assertEqual(detail["episodes_info"], snapshot["episodes_info"])
-            for season, expected in [(1, rows), (1, rows), (0, [special])]:
-                self.assertEqual(self.client.get(f"{url}/season/{season}").json()["data"], expected)
+            self.assertEqual(detail["library_episode_numbers"], {"1": [2]})
+            for season, row, state in [(1, rows[0], "in_library"), (1, rows[0], "not_in_library"), (0, special, "in_library")]:
+                self.assertEqual(self.client.get(f"{url}/season/{season}").json()["data"], [{**row, "library_state": state}])
+            self.assertEqual(existing.await_count, 4)
+            self.assertEqual(existing.await_args.kwargs["media_id"], "999")
             self.assertEqual(episodes.await_count, 2)
             episodes.assert_awaited_with(999, 1, episode_group="original")
 
@@ -463,10 +532,57 @@ class PortalRequestsApiTests(unittest.TestCase):
 
         url = f"/api/v1/requests/{row_id}"
         with patch("app.api.portal_requests._season_episodes", side_effect=fetch_with_interleaved_write) as fetch:
-            self.assertEqual(self.client.get(f"{url}/season/1").json()["data"], first)
-            self.assertEqual(self.client.get(f"{url}/season/2").json()["data"], second)
+            self.assertEqual(self.client.get(f"{url}/season/1").json()["data"], [{**first[0], "library_state": "unknown"}])
+            self.assertEqual(self.client.get(f"{url}/season/2").json()["data"], [{**second[0], "library_state": "unknown"}])
             fetch.assert_awaited_once()
         self.assertEqual(self.client.get(url).json()["data"]["episodes_info"], {"1": first, "2": second})
+
+    def test_remote_states_match_actual_numbers_not_positions(self):
+        self._login_session()
+        url = "/api/v1/requests/tmdb/tv/7/season/1"
+        rows = [{"number": 3, "air_date": "2020-01-01"}, {"episode": 6},
+                {"episode_number": 8, "air_date": "2099-01-01"}, {},
+                {"episode_number": True}, {"episode_number": 6, "season_number": 2}]
+        with patch.object(services, "moviepilot_enabled", return_value=True), patch.object(services, "MoviePilotClient") as factory:
+            mp = factory.return_value.__aenter__.return_value
+            mp.season_episodes.return_value = rows
+            for result, first, second in [({1: {1, 6}}, "not_in_library", "in_library"),
+                                          ({}, "not_in_library", "not_in_library"),
+                                          (None, "unknown", "unknown"),
+                                          (services.MoviePilotError("offline"), "unknown", "unknown")]:
+                mp.existing_episodes.side_effect = [result]
+                data = self.client.get(url).json()["data"]
+                self.assertEqual([r["library_state"] for r in data], [first, second, "not_aired", "unknown", "unknown", "unknown"])
+
+    def test_tv_history_requires_verified_aired_gaps_before_subscribing(self):
+        token = self._login_session()
+        async def history():
+            async with SessionLocal() as db:
+                user = await db.get(ManagedUser, self.user_id)
+                db.add(MediaRequestSummary(server_id=user.server_id, tmdb_id=999, media_type="tv",
+                                           title="剧集", status="in_library", processed_at=utcnow()))
+                await db.commit()
+        asyncio.run(history())
+        detail = {"tmdb_id": 999, "media_type": "tv", "title": "剧集", "library_episode_numbers": {"1": [1, 3]}}
+        def submit(seasons):
+            return self.client.post("/api/v1/requests", json={"csrf_token": token, "media_type": "tv", "tmdb_id": 999,
+                                                              "seasons": seasons, "detail": {"library_episode_numbers": {}}})
+        with patch.object(services, "moviepilot_enabled", return_value=True), patch.object(services, "MoviePilotClient") as factory, patch.object(
+            services, "moviepilot_details", new=AsyncMock(return_value=detail)
+        ), patch.object(services, "_safe_notify", new=AsyncMock()):
+            mp = factory.return_value.__aenter__.return_value
+            mp.subscribe.return_value = 123
+            mp.season_episodes.return_value = [{"episode_number": 1}, {"episode_number": 3}, {"episode_number": 4, "air_date": "2099-01-01"}]
+            for seasons in [[], [False], [-1], [1.5], [1]]:
+                self.assertEqual(submit(seasons).status_code, 400)
+            mp.subscribe.assert_not_awaited()
+            mp.season_episodes.return_value.append({"episode_number": 2, "air_date": "2020-02-02"})
+            result = submit([1, 1])
+            self.assertEqual(result.status_code, 201, result.text)
+            self.assertEqual(result.json()["data"]["season_numbers"], [1])
+            self.assertEqual(submit([1]).status_code, 400)
+            mp.subscribe.assert_awaited_once()
+            self.assertEqual(mp.subscribe.await_args.kwargs["season"], 1)
 
     def test_search_seasons_require_login_and_distinguish_empty_from_failure(self):
         url = "/api/v1/requests/tmdb/tv/7/season/1"

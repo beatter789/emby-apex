@@ -8,6 +8,7 @@ user's private request notes.
 from __future__ import annotations
 
 import json
+from datetime import date
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Request
@@ -162,6 +163,47 @@ async def request_tmdb_details_api(
     return _ok(detail)
 
 
+@router.get("/requests/tmdb/{media_type}/{media_id}/library")
+async def search_library_api(
+    request: Request, db: DbSession, media_type: str, media_id: str,
+    media_source: str = "themoviedb", title: str = "", year: int | None = None,
+) -> JSONResponse:
+    if await _portal_api_user(request, db) is None:
+        return _error("未登录或登录已失效", status_code=401)
+    if media_type not in services.MEDIA_TYPES or not media_id.strip() or len(media_id) > 128:
+        return _error("作品标识无效", status_code=400)
+    await _ensure_latest_runtime_settings(db)
+    return _library_response(await services.check_media_library(media_type, media_source, media_id, title, year))
+
+
+def _library_response(data: dict[str, Any]) -> JSONResponse:
+    response = _ok(data)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@router.get("/requests/{request_id}/library")
+async def request_library_api(request: Request, db: DbSession, request_id: int) -> JSONResponse:
+    user = await _portal_api_user(request, db)
+    if user is None:
+        return _error("未登录或登录已失效", status_code=401)
+    model = MediaRequest if request_id > 0 else MediaRequestSummary
+    item = await db.get(model, abs(request_id))
+    if item is None or item.server_id != user.server_id or (
+        isinstance(item, MediaRequest) and item.managed_user_id != user.id and item.status != "in_library"
+    ):
+        return _error("求片记录不存在", status_code=404)
+    await _ensure_latest_runtime_settings(db)
+    return _library_response(await _check_request_library(item))
+
+
+async def _check_request_library(item: MediaRequest | MediaRequestSummary) -> dict[str, Any]:
+    return await services.check_media_library(
+        item.media_type, getattr(item, "media_source", None) or "themoviedb",
+        getattr(item, "media_id", None) or str(item.tmdb_id), item.title or "", item.year,
+    )
+
+
 @router.get("/requests/{request_id}")
 async def request_detail_api(
     request_id: int, request: Request, db: DbSession
@@ -223,7 +265,7 @@ async def request_detail_api(
         except RegistrationError:
             detail = {}
         if detail:
-            snapshot = dict(detail)
+            snapshot = {key: value for key, value in detail.items() if not key.startswith("library_")}
             item.title = str(detail.get("title") or item.title or item.tmdb_id)
             item.original_title = str(detail.get("original_title") or item.original_title or "")
             item.year = detail.get("year") or item.year
@@ -240,7 +282,11 @@ async def request_detail_api(
         else:
             item.detail_snapshot = json.dumps({"_hydration_attempted": True}, ensure_ascii=False)
         await db.commit()
-    return _ok(_media_request_json(item, viewer_user_id=user.id))
+    payload = _media_request_json(item, viewer_user_id=user.id)
+    if item.media_type == "tv":
+        await _ensure_latest_runtime_settings(db)
+        payload.update(await _check_request_library(item))
+    return _ok(payload)
 
 
 async def _season_episodes(
@@ -254,9 +300,55 @@ async def _season_episodes(
         return await client.season_episodes(tmdb_id, season_number)
 
 
+async def _with_library_states(
+    db: AsyncSession,
+    rows: list[dict[str, Any]],
+    *,
+    season_number: int,
+    media_source: str,
+    media_id: str,
+    title: str = "",
+    year: int | None = None,
+) -> list[dict[str, Any]]:
+    if not rows:
+        return []
+    await _ensure_latest_runtime_settings(db)
+    present = None
+    if services.moviepilot_enabled() and media_id:
+        try:
+            async with services.MoviePilotClient() as client:
+                existing = await client.existing_episodes(
+                    media_source=media_source, media_id=media_id, title=title, year=year, season=season_number,
+                )
+            if existing is not None:
+                present = existing.get(season_number, set())
+        except services.MoviePilotError:
+            pass
+    result: list[dict[str, Any]] = []
+    today = date.today()
+    for row in rows:
+        number = services.episode_number(row, season_number)
+        try:
+            air_date = date.fromisoformat(str(row.get("air_date") or "")[:10])
+        except ValueError:
+            air_date = None
+        state = "unknown"
+        if number is not None:
+            if present is not None and number in present:
+                state = "in_library"
+            elif air_date and air_date > today:
+                state = "not_aired"
+            elif present is not None:
+                state = "not_in_library"
+        result.append({**row, "library_state": state})
+    return result
+
+
 @router.get("/requests/tmdb/tv/{tmdb_id}/season/{season_number}")
 async def search_season_api(
-    tmdb_id: int, season_number: int, request: Request, db: DbSession
+    tmdb_id: int, season_number: int, request: Request, db: DbSession,
+    media_source: str = "themoviedb", media_id: str = "", title: str = "", year: int | None = None,
+    episode_group: str | None = None,
 ) -> JSONResponse:
     """Search results have no local request id until the user subscribes."""
     if await _portal_api_user(request, db) is None:
@@ -264,7 +356,12 @@ async def search_season_api(
     if tmdb_id <= 0 or season_number < 0:
         return _error("季集信息无效", status_code=400)
     try:
-        return _ok(await _season_episodes(db, tmdb_id, season_number))
+        rows = await _season_episodes(db, tmdb_id, season_number, episode_group)
+        rows = await _with_library_states(
+            db, rows, season_number=season_number, media_source=media_source,
+            media_id=media_id or str(tmdb_id), title=title, year=year,
+        )
+        return _ok(rows)
     except Exception:
         return _error("剧集加载失败，请重试。", status_code=502)
 
@@ -304,7 +401,12 @@ async def request_season_api(
         isinstance(row, dict) and str(row.get("name") or row.get("title") or "").strip()
         for row in cached
     ):
-        return _ok(cached)
+        rows = await _with_library_states(
+            db, cached, season_number=season_number,
+            media_source=getattr(item, "media_source", None) or "themoviedb",
+            media_id=getattr(item, "media_id", None) or str(item.tmdb_id), title=item.title or "", year=item.year,
+        )
+        return _ok(rows)
     if not item.tmdb_id:
         return _ok([])
     try:
@@ -334,6 +436,12 @@ async def request_season_api(
             break
         await db.refresh(item, ["detail_snapshot"])
         snapshot = _json_object(item.detail_snapshot)
+    rows = await _with_library_states(
+        db, rows, season_number=season_number,
+        media_source=getattr(item, "media_source", None) or "themoviedb",
+        media_id=getattr(item, "media_id", None) or str(item.tmdb_id),
+        title=item.title or "", year=item.year,
+    )
     return _ok(rows)
 
 
@@ -368,8 +476,12 @@ async def create_request_api(request: Request, db: DbSession) -> JSONResponse:
     note = str(payload.get("note") or "")
     media_source = str(payload.get("media_source") or "themoviedb").strip()
     media_id = str(payload.get("media_id") or tmdb_id).strip()
-    raw_seasons = payload.get("seasons") or []
-    seasons = [int(x) for x in raw_seasons] if isinstance(raw_seasons, list) and all(str(x).lstrip("-").isdigit() for x in raw_seasons) else None
+    seasons = None
+    if "seasons" in payload:
+        raw_seasons = payload["seasons"]
+        if not isinstance(raw_seasons, list) or not all(str(x).isdecimal() and len(str(x)) <= 9 for x in raw_seasons):
+            return _error("季信息无效", status_code=400)
+        seasons = [int(x) for x in raw_seasons]
     detail_payload = payload.get("detail")
     if not isinstance(detail_payload, dict):
         detail_payload = None

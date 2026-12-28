@@ -43,6 +43,27 @@ class _EntryAssets(HTMLParser):
             self.paths.add(reference)
 
 
+def _build_assets(scope: str) -> set[str]:
+    """Follow only this entry's Vite graph, including cyclic dynamic imports."""
+    manifest = json.loads((_FRONTEND / "build-manifest.json").read_text(encoding="utf-8"))
+    pending = [f"{scope}.html"]
+    seen: set[str] = set()
+    paths: set[str] = set()
+    while pending:
+        key = pending.pop()
+        if key in seen:
+            continue
+        seen.add(key)
+        chunk = manifest[key]
+        pending.extend(chunk.get("imports", []))
+        pending.extend(chunk.get("dynamicImports", []))
+        for file in (chunk["file"], *chunk.get("css", [])):
+            if not file.endswith((".js", ".css")) or not (_FRONTEND / file).resolve().is_relative_to(_FRONTEND.resolve()):
+                raise ValueError("invalid build asset")
+            paths.add(f"/static/frontend/{file}")
+    return paths
+
+
 def _worker(scope: str) -> Response:
     # Read the deployed HTML rather than relying on build-time chunk names in Python.
     # Sync route: hashing and reading the small set of local assets run off the event loop.
@@ -51,17 +72,20 @@ def _worker(scope: str) -> Response:
         parser.feed((_FRONTEND / f"{scope}.html").read_text(encoding="utf-8"))
         parser.close()
         paths = sorted(parser.paths | {"/static/brand-logo.png", "/static/logoicon.png"})
+        lazy_paths = sorted(_build_assets(scope).difference(paths))
         source = (_STATIC / "sw.js").read_bytes()
         version = hashlib.sha256(source)
-        for path in paths:
+        for path in paths + lazy_paths:
             asset = (_STATIC / urlsplit(path).path.removeprefix("/static/")).resolve()
             if not asset.is_relative_to(_STATIC.resolve()):
                 raise ValueError("invalid build asset path")
             version.update(path.encode())
             version.update(hashlib.sha256(asset.read_bytes()).digest())
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise HTTPException(status_code=503, detail="PWA assets unavailable") from exc
-    config = json.dumps({"scope": scope, "version": version.hexdigest()[:16], "assets": paths})
+    config = json.dumps({
+        "scope": scope, "version": version.hexdigest()[:16], "assets": paths, "lazyAssets": lazy_paths,
+    })
     return Response(
         b"const APEX_PWA = " + config.encode() + b";\n" + source,
         media_type="application/javascript",

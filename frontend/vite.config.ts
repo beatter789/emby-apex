@@ -9,7 +9,7 @@ export default defineConfig({
   build: {
     outDir: '../app/static/frontend',
     emptyOutDir: true,
-    manifest: false,
+    manifest: 'build-manifest.json',
     rollupOptions: {
       input: {
         admin: resolve(__dirname, 'admin.html'),

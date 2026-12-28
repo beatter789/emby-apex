@@ -1,0 +1,169 @@
+{
+  "_AuthCard.vue_vue_type_script_setup_true_lang-By75xtsD.js": {
+    "file": "chunks/AuthCard.vue_vue_type_script_setup_true_lang-By75xtsD.js",
+    "name": "AuthCard.vue_vue_type_script_setup_true_lang",
+    "imports": [
+      "_mount-BQv7iwVb.js",
+      "_api-CujC0J86.js"
+    ]
+  },
+  "_RequestApp-D3giYrB8.js": {
+    "file": "chunks/RequestApp-D3giYrB8.js",
+    "name": "RequestApp",
+    "isDynamicEntry": true,
+    "imports": [
+      "_mount-BQv7iwVb.js",
+      "_api-CujC0J86.js",
+      "_index-BqSIEPDA.js",
+      "_film-DMSkUMRY.js"
+    ],
+    "dynamicImports": [
+      "src/portal/MediaDetailView.vue"
+    ],
+    "css": [
+      "assets/RequestApp.css"
+    ]
+  },
+  "_RequestApp.css": {
+    "file": "assets/RequestApp.css",
+    "src": "_RequestApp.css"
+  },
+  "_api-CujC0J86.js": {
+    "file": "chunks/api-CujC0J86.js",
+    "name": "api",
+    "imports": [
+      "_mount-BQv7iwVb.js"
+    ]
+  },
+  "_film-DMSkUMRY.js": {
+    "file": "chunks/film-DMSkUMRY.js",
+    "name": "film",
+    "imports": [
+      "_api-CujC0J86.js"
+    ]
+  },
+  "_index-BqSIEPDA.js": {
+    "file": "chunks/index-BqSIEPDA.js",
+    "name": "index",
+    "imports": [
+      "_mount-BQv7iwVb.js",
+      "_api-CujC0J86.js"
+    ]
+  },
+  "_mount-BQv7iwVb.js": {
+    "file": "chunks/mount-BQv7iwVb.js",
+    "name": "mount",
+    "css": [
+      "assets/mount.css"
+    ]
+  },
+  "_mount.css": {
+    "file": "assets/mount.css",
+    "src": "_mount.css"
+  },
+  "_x-BVPMkKA5.js": {
+    "file": "chunks/x-BVPMkKA5.js",
+    "name": "x",
+    "imports": [
+      "_api-CujC0J86.js"
+    ]
+  },
+  "admin.html": {
+    "file": "admin.js",
+    "name": "admin",
+    "src": "admin.html",
+    "isEntry": true,
+    "imports": [
+      "_mount-BQv7iwVb.js"
+    ],
+    "dynamicImports": [
+      "src/admin/LoginApp.vue",
+      "src/admin/AdminApp.vue"
+    ]
+  },
+  "portal.html": {
+    "file": "portal.js",
+    "name": "portal",
+    "src": "portal.html",
+    "isEntry": true,
+    "imports": [
+      "_mount-BQv7iwVb.js"
+    ],
+    "dynamicImports": [
+      "src/portal/AccountApp.vue",
+      "src/portal/AuthApp.vue"
+    ],
+    "css": [
+      "assets/portal.css"
+    ]
+  },
+  "src/admin/AdminApp.vue": {
+    "file": "chunks/AdminApp-CZqOVpMy.js",
+    "name": "AdminApp",
+    "src": "src/admin/AdminApp.vue",
+    "isDynamicEntry": true,
+    "imports": [
+      "_mount-BQv7iwVb.js",
+      "_api-CujC0J86.js",
+      "_index-BqSIEPDA.js",
+      "_film-DMSkUMRY.js",
+      "_x-BVPMkKA5.js"
+    ],
+    "css": [
+      "assets/AdminApp.css"
+    ]
+  },
+  "src/admin/LoginApp.vue": {
+    "file": "chunks/LoginApp-Byvmzuvn.js",
+    "name": "LoginApp",
+    "src": "src/admin/LoginApp.vue",
+    "isDynamicEntry": true,
+    "imports": [
+      "_api-CujC0J86.js",
+      "_mount-BQv7iwVb.js",
+      "_AuthCard.vue_vue_type_script_setup_true_lang-By75xtsD.js"
+    ]
+  },
+  "src/portal/AccountApp.vue": {
+    "file": "chunks/AccountApp-Bx-Qv2dx.js",
+    "name": "AccountApp",
+    "src": "src/portal/AccountApp.vue",
+    "isDynamicEntry": true,
+    "imports": [
+      "_mount-BQv7iwVb.js",
+      "_api-CujC0J86.js",
+      "_index-BqSIEPDA.js"
+    ],
+    "dynamicImports": [
+      "_RequestApp-D3giYrB8.js"
+    ]
+  },
+  "src/portal/AuthApp.vue": {
+    "file": "chunks/AuthApp-D2BmD94W.js",
+    "name": "AuthApp",
+    "src": "src/portal/AuthApp.vue",
+    "isDynamicEntry": true,
+    "imports": [
+      "_api-CujC0J86.js",
+      "_mount-BQv7iwVb.js",
+      "_AuthCard.vue_vue_type_script_setup_true_lang-By75xtsD.js"
+    ]
+  },
+  "src/portal/MediaDetailView.vue": {
+    "file": "chunks/MediaDetailView-D2PbmFWE.js",
+    "name": "MediaDetailView",
+    "src": "src/portal/MediaDetailView.vue",
+    "isDynamicEntry": true,
+    "imports": [
+      "_mount-BQv7iwVb.js",
+      "_api-CujC0J86.js",
+      "_RequestApp-D3giYrB8.js",
+      "_x-BVPMkKA5.js",
+      "_index-BqSIEPDA.js",
+      "_film-DMSkUMRY.js"
+    ],
+    "css": [
+      "assets/MediaDetailView.css"
+    ]
+  }
+}

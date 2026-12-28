@@ -1,6 +1,6 @@
-import AdminApp from './AdminApp.vue';
-import LoginApp from './LoginApp.vue';
-import { mountApex } from '../shared/mount';
+import { lazyView, mountApex } from '../shared/mount';
 
 const root = document.getElementById('app');
-if (root) mountApex(root, window.location.pathname === '/login' ? LoginApp : AdminApp);
+if (root) mountApex(root, window.location.pathname === '/login'
+  ? lazyView(() => import('./LoginApp.vue'))
+  : lazyView(() => import('./AdminApp.vue')));

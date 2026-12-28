@@ -283,12 +283,65 @@ class MoviePilotClient:
                     return [row for row in value if isinstance(row, dict)]
         return []
 
+    async def existing_episodes(
+        self,
+        *,
+        media_source: str,
+        media_id: str,
+        title: str = "",
+        year: int | None = None,
+        season: int | None = None,
+    ) -> dict[int, set[int]] | None:
+        """Return MoviePilot's media-server episode numbers by season.
+
+        ``None`` means the query failed or returned an invalid shape; an empty
+        mapping is a successful response with no indexed episodes.
+        """
+        payload: dict[str, Any] = {
+            "type": "电视剧",
+            "title": title,
+            "year": str(year or ""),
+            "media_source": _source(media_source),
+            "media_id": str(media_id),
+        }
+        if season is not None:
+            payload["season"] = season
+        data = await self._request("POST", "mediaserver/exists_remote", json=payload)
+        if not isinstance(data, dict):
+            return None
+        result: dict[int, set[int]] = {}
+        for raw_season, raw_episodes in data.items():
+            if not str(raw_season).isdecimal() or not isinstance(raw_episodes, list):
+                return None
+            season_number = int(raw_season)
+            if season_number in result:
+                return None
+            episode_numbers: set[int] = set()
+            for raw_episode in raw_episodes:
+                if not str(raw_episode).isdecimal() or int(raw_episode) <= 0:
+                    return None
+                episode_numbers.add(int(raw_episode))
+            result[season_number] = episode_numbers
+        return result
+
     async def exists(self, *, mtype: str, media_source: str, media_id: str, season: int | None = None, title: str = "", year: int | None = None) -> bool | None:
         params = {"mtype": mtype, "media_source": _source(media_source), "media_id": media_id, "title": title, "year": year or ""}
         if season is not None: params["season"] = season
         data = await self._request("GET", "mediaserver/exists", params=params)
-        if not isinstance(data, dict) or "item" not in data: return None
-        return data.get("item") is not None
+        if not isinstance(data, dict) or "item" not in data or data.get("success") is False:
+            return None
+        item = data["item"]
+        # V3 returns success=true with an empty item on a library miss.
+        if item is None or item == {}:
+            return False
+        if not isinstance(item, dict):
+            return None
+        item_id = item.get("id")
+        if isinstance(item_id, str) and item_id.strip() not in {"", "0"}:
+            return True
+        if type(item_id) is int and item_id > 0:
+            return True
+        return None
 
     async def subscribe(self, *, name: str, media_type: str, media_source: str, media_id: str, year: int | None = None, season: int | None = None) -> int:
         # ``season`` is optional in V3 but sending an explicit null for movies

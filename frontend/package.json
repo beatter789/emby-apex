@@ -6,7 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "typecheck": "vue-tsc --noEmit"
+    "typecheck": "vue-tsc --noEmit",
+    "test:layout": "npm run build && node tests/layout.mjs",
+    "test:pwa": "npm run build && node tests/pwa.mjs"
   },
   "dependencies": {
     "lucide-vue-next": "^0.468.0",
@@ -17,6 +19,7 @@
   "devDependencies": {
     "@types/node": "^22.10.2",
     "@vitejs/plugin-vue": "^5.2.1",
+    "playwright-core": "1.56.1",
     "sass": "1.97.3",
     "typescript": "^5.7.2",
     "vite": "^6.0.7",

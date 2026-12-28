@@ -70,7 +70,14 @@ class ApexNamingTests(unittest.TestCase):
                 self.assertIn(f"/static/frontend/{scope}.js", assets)
                 self.assertEqual("/static/frontend/portal.js" in assets, scope == "portal")
                 self.assertEqual("/static/frontend/admin.js" in assets, scope == "admin")
-                for url in assets:
+                lazy = set(config["lazyAssets"])
+                self.assertTrue(assets.isdisjoint(lazy))
+                for module in ("AccountApp", "RequestApp", "MediaDetailView", "AuthApp"):
+                    self.assertEqual(any(f"/chunks/{module}-" in url for url in lazy), scope == "portal")
+                for module in ("AdminApp", "LoginApp"):
+                    self.assertEqual(any(f"/chunks/{module}-" in url for url in lazy), scope == "admin")
+                self.assertEqual("/static/frontend/assets/MediaDetailView.css" in lazy, scope == "portal")
+                for url in assets | lazy:
                     self.assertTrue(url.endswith((".js", ".css", ".png")))
                     self.assertEqual(client.get(url).status_code, 200)
 
@@ -89,7 +96,9 @@ class ApexNamingTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         source = (root / "frontend/src/admin/AdminApp.vue").read_text(encoding="utf-8")
         styles = (root / "app/static/ui.css").read_text(encoding="utf-8")
-        built = (root / "app/static/frontend/admin.js").read_text(encoding="utf-8")
+        frontend = root / "app/static/frontend"
+        manifest = json.loads((frontend / "build-manifest.json").read_text(encoding="utf-8"))
+        built = (frontend / manifest["src/admin/AdminApp.vue"]["file"]).read_text(encoding="utf-8")
         for label in ("常规设置", "通知", "注册通知", "到期通知", "求片通知", "其他通知"):
             self.assertIn(label, source)
         self.assertIn("notification-light", source)

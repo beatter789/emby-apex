@@ -8,7 +8,7 @@ import logging
 import secrets
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -2889,8 +2889,8 @@ def _normalize_mp(item: dict[str, Any]) -> dict[str, Any] | None:
         for key, values in raw_season_episodes.items():
             if isinstance(values, list):
                 generated[str(key)] = [
-                    {"episode_number": int(v)} if str(v).lstrip("-").isdigit() else {"episode_number": i + 1}
-                    for i, v in enumerate(values)
+                    dict(v) if isinstance(v, dict) else {"episode_number": int(v) if str(v).isdecimal() else None}
+                    for v in values
                 ]
         if generated:
             if isinstance(episodes_info, dict):
@@ -3049,6 +3049,7 @@ async def moviepilot_details(media_source: str, media_id: str, media_type: str |
                             grouped_seasons = []
                         if grouped_seasons:
                             result["season_info"] = _mp_seasons(grouped_seasons)
+                            result["episode_group"] = group_id
     except MoviePilotError as exc: raise RegistrationError(str(exc)) from exc
     result = result or {"media_source": media_source, "media_id": media_id, "tmdb_id": int(media_id) if str(media_id).isdigit() else 0, "media_type": media_type or "movie", "title": media_id}
     # MoviePilot installations can return a compact identity-only payload.
@@ -3081,13 +3082,45 @@ async def moviepilot_details(media_source: str, media_id: str, media_type: str |
             result["media_source"] = media_source
             result["media_id"] = str(media_id)
             result["tmdb_id"] = numeric_id
+    result.update(await check_media_library(
+        normalized_type, media_source, media_id, result.get("title", ""), result.get("year"),
+    ))
+    return result
+
+
+async def check_media_library(
+    media_type: str, media_source: str, media_id: str, title: str = "", year: int | None = None,
+) -> dict[str, Any]:
+    """Read live presence without consulting the search cache or modifying request history."""
+    result: dict[str, Any] = {"library_state": "unknown", "library_checked_at": None}
+    if media_type == "tv":
+        result.update(library_episode_numbers=None, library_checked_date=date.today().isoformat())
+    if not moviepilot_enabled():
+        return {**result, "library_check_error": "disabled"}
+    identity = dict(media_source=media_source, media_id=media_id, title=title, year=year)
     try:
         async with MoviePilotClient() as client:
-            value = await client.exists(mtype=_mp_type(result["media_type"]), media_source=media_source, media_id=media_id, title=result.get("title", ""), year=result.get("year"))
-        result["library_state"] = "in_library" if value is True else "not_in_library" if value is False else "unknown"
-    except MoviePilotError:
-        result["library_state"] = "unknown"
+            if media_type == "tv":
+                # A series entry alone does not establish that any episode exists.
+                episodes = await client.existing_episodes(**identity)
+                if episodes is None:
+                    return {**result, "library_check_error": "unavailable"}
+                result["library_episode_numbers"] = {str(n): sorted(rows) for n, rows in episodes.items()}
+                present = any(episodes.values())
+            else:
+                present = await client.exists(mtype=_mp_type(media_type), **identity)
+                if present is None:
+                    return {**result, "library_check_error": "unavailable"}
+    except (MoviePilotError, TimeoutError):
+        return {**result, "library_check_error": "unavailable"}
+    result.update(
+        library_state="in_library" if present else "not_in_library",
+        library_checked_at=utcnow().isoformat(timespec="seconds"),
+        library_check_error=None,
+    )
     return result
+
+
 TMDB_MODES = {"multi", "movie", "tv", "movie_id", "tv_id"}
 
 
@@ -3157,6 +3190,40 @@ async def tmdb_details(media_type: str, tmdb_id: int) -> dict[str, Any]:
     return result
 
 
+def episode_number(row: dict[str, Any], season: int) -> int | None:
+    raw_season = row.get("season_number", row.get("season", season))
+    raw = next((row[key] for key in ("episode_number", "episode", "number") if row.get(key) is not None), None)
+    if not str(raw_season).isdecimal() or int(raw_season) != season or not str(raw).isdecimal():
+        return None
+    return int(raw) or None
+
+
+async def _check_library_gaps(detail: dict[str, Any], seasons: list[int]) -> None:
+    """Revalidate exceptions to the server-wide library lock using only upstream data."""
+    indexed = detail.get("library_episode_numbers")
+    tmdb_id = detail.get("tmdb_id")
+    if indexed is None or not tmdb_id or detail.get("media_type") != "tv":
+        raise RegistrationError("暂时无法确认缺集，请稍后重试")
+    async with MoviePilotClient() as client:
+        for season in seasons:
+            try:
+                rows = await client.season_episodes(tmdb_id, season, episode_group=detail.get("episode_group"))
+            except MoviePilotError as exc:
+                raise RegistrationError(f"第 {season} 季目录加载失败，请重试") from exc
+            present = set(indexed.get(str(season), []))
+            for row in rows:
+                number = episode_number(row, season)
+                if number is None or number in present:
+                    continue
+                try:
+                    if date.fromisoformat(str(row.get("air_date"))[:10]) <= date.today():
+                        break
+                except ValueError:
+                    continue
+            else:
+                raise RegistrationError(f"第 {season} 季未确认有已播缺集，请刷新详情")
+
+
 async def create_media_request(
     db: AsyncSession,
     user: ManagedUser,
@@ -3180,10 +3247,23 @@ async def create_media_request(
     if len(note) > 1000:
         raise RegistrationError("备注不能超过 1000 个字符")
 
+    if media_type == "tv" and seasons is not None:
+        if not seasons or any(type(n) is not int or n < 0 for n in seasons):
+            raise RegistrationError("请选择有效的季")
+        seasons = sorted(set(seasons))
+    identity_library = False
     identity_source, identity_id = media_source, (media_id or str(tmdb_id))
     if moviepilot_enabled() and identity_id:
-        identity_rows = (await db.scalars(select(MediaRequest).where(MediaRequest.server_id == user.server_id, MediaRequest.managed_user_id == user.id, MediaRequest.media_source == identity_source, MediaRequest.media_id == identity_id))).all()
-        if any(r.status == "in_library" for r in identity_rows): raise RegistrationError("该作品已入库")
+        identity_rows = (await db.scalars(
+            select(MediaRequest).where(
+                MediaRequest.server_id == user.server_id,
+                MediaRequest.managed_user_id == user.id,
+                MediaRequest.media_type == media_type,
+                MediaRequest.media_source == identity_source,
+                MediaRequest.media_id == identity_id,
+            )
+        )).all()
+        identity_library = any(r.status == "in_library" for r in identity_rows)
         if any(r.status == "pending" for r in identity_rows): raise RegistrationError("你已经求过这部作品，请勿重复提交")
 
     already_library = await db.scalar(
@@ -3202,8 +3282,7 @@ async def create_media_request(
             MediaRequestSummary.status == "in_library",
         ).limit(1)
     )
-    if already_library is not None or summary_library is not None:
-        raise RegistrationError("该作品已入库")
+    has_history = identity_library or already_library is not None or summary_library is not None
 
     existing = (
         await db.scalars(
@@ -3215,12 +3294,17 @@ async def create_media_request(
             )
         )
     ).all()
-    if any(item.status == "in_library" for item in existing):
+    if has_history and not (media_type == "tv" and seasons and moviepilot_enabled()
+                            and media_source == "themoviedb" and tmdb_id > 0 and identity_id == str(tmdb_id)):
         raise RegistrationError("该作品已入库")
     if any(item.status == "pending" for item in existing):
         raise RegistrationError("你已经求过这部作品，请勿重复提交")
 
     detail = await tmdb_details(media_type, tmdb_id) if not moviepilot_enabled() else await moviepilot_details(media_source, media_id or str(tmdb_id), media_type)
+    if has_history and seasons:
+        if detail.get("tmdb_id") != tmdb_id:
+            raise RegistrationError("作品信息不一致，请刷新后重试")
+        await _check_library_gaps(detail, seasons)
     supplied = _normalize_mp(detail_override or {}) if isinstance(detail_override, dict) else None
     if supplied:
         # Search results already contain useful metadata.  Use it to repair a

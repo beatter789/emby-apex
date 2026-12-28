@@ -94,6 +94,53 @@ class MoviePilotEpisodeApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.await_args_list[0].args, ("GET", "media/groups/325709"))
         self.assertEqual(request.await_args_list[1].args, ("GET", "media/groups/325709"))
 
+    async def test_search_hit_is_not_a_library_hit(self):
+        client = MoviePilotClient(url="https://mp.test", username="tester", password="test")
+        client._token = "test"
+        client._client = AsyncMock(spec=httpx.AsyncClient)
+        movie = {"title": "沙丘3", "media_id": "1170608", "media_source": "themoviedb", "year": 2026}
+        client._client.request.side_effect = [
+            httpx.Response(200, request=httpx.Request("GET", client.base + path), json={"success": True, "data": data})
+            for path, data in [("/media/search", [movie]), ("/mediaserver/exists", {"item": {}})]
+        ]
+        result, = await client.search_media("沙丘3")
+        self.assertIs(await client.exists(mtype="电影", **result), False)
+        call = client._client.request.await_args
+        self.assertEqual(call.args, ("GET", client.base + "/mediaserver/exists"))
+        self.assertEqual(call.kwargs["params"], {"mtype": "电影", **movie})
+
+    async def test_remote_episode_numbers_require_a_valid_mapping(self):
+        client = object.__new__(MoviePilotClient)
+        for data, expected in [
+            ({}, {}), ({"0": []}, {0: set()}),
+            ({"1": [1, "3", 3, 6]}, {1: {1, 3, 6}}),
+            ({"error": "unavailable"}, None), ({"1": {}}, None),
+            ({"1": [False]}, None), ({"1": [1.5]}, None),
+            ({"1": [0]}, None), ({"-1": [1]}, None), (None, None),
+        ]:
+            with self.subTest(data=data):
+                client._request = AsyncMock(return_value=data)
+                result = await client.existing_episodes(media_source="tmdb", media_id="1396", season=0)
+                self.assertEqual(result, expected)
+                self.assertEqual(client._request.await_args.kwargs["json"]["season"], 0)
+
+    async def test_exists_requires_a_library_item_id(self):
+        client = object.__new__(MoviePilotClient)
+        for data, expected in [
+            ({"item": {"id": "emby-item-1", "server": "library"}}, True),
+            ({"item": {"id": 42}}, True),
+            ({"item": None}, False),
+            ({"item": {"name": "missing id"}}, None),
+            ({"item": {"id": "  "}}, None),
+            ({"item": {"id": True}}, None),
+            ({"item": []}, None),
+            ({}, None),
+        ]:
+            with self.subTest(data=data):
+                client._request = AsyncMock(return_value=data)
+                result = await client.exists(mtype="电影", media_source="themoviedb", media_id="123")
+                self.assertIs(result, expected)
+
     async def test_detail_qualifies_bare_provider_ids(self):
         client = object.__new__(MoviePilotClient)
         request = AsyncMock(return_value={"title": "剧集"})
